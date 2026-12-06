@@ -606,57 +606,76 @@
   animation: settings-in 0.26s cubic-bezier(0.32, 0.72, 0.24, 1);
 }
 
-/* ── 通知流（OC-20261113-001 P2，展开面板内的一节）──────────────────────── */
-
-.notif-stream {
-  margin-top: 4px;
-  padding: 8px 10px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.07);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-height: 0;
-}
-
-.notif-stream-head {
-  font-size: 11px;
-  opacity: 0.6;
-}
-
-.notif-empty {
-  font-size: 11px;
-  opacity: 0.45;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.notif-row {
+/* ── 独立消息通知岛（OC-20261206-001 K3）───────────────────────────────────
+   原岛正下方弹出，显示 5s 后消失（时长在 useNotifications.ts 的 VISIBLE_MS）。
+   同窗浮层（路径 A）：island 窗口 420×210，药丸 10..54，这里 68 起，足够容纳。
+   纯展示：pointer-events none、不进热区，窗口保持点击穿透。 */
+.msg-island {
+  position: absolute;
+  top: 68px;
+  left: 50%;
+  transform: translateX(-50%);
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 200px;
+  max-width: 380px;
+  padding: 8px 14px;
   font-size: 12px;
-  min-width: 0;
+  color: rgba(255, 255, 255, 0.92);
+  background: rgba(24, 24, 31, 0.58);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  backdrop-filter: blur(28px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 14px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  white-space: nowrap;
+  z-index: 10;
+  animation: msg-island-in 0.24s ease-out;
 }
 
-.notif-app {
+/* AI 洞察条（InsightBar）同在 65px：两者同时出现时通知岛下移错开。 */
+.msg-island--stacked {
+  top: 112px;
+}
+
+@keyframes msg-island-in {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+}
+
+.msg-island-dot {
   flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--gs-accent, #8ad7ff);
+}
+
+.msg-island-app {
+  flex: 0 1 auto;
   max-width: 30%;
+  color: var(--gs-text-dim);
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
-  opacity: 0.6;
 }
 
-.notif-title {
+.msg-island-title {
   flex: 1 1 auto;
+  min-width: 0;
+  font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
-.notif-time {
+.msg-island-time {
   flex: 0 0 auto;
   font-size: 10px;
   opacity: 0.5;

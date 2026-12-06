@@ -19,6 +19,8 @@ interface MenuApp {
 interface MenuSnapshot {
   ready: boolean;
   icons_done: boolean;
+  /** OC-20261206-001 K2：有目录扫描在进行（继续轮询直到 false）。 */
+  scanning?: boolean;
   apps: MenuApp[];
   pinned: string[];
 }
@@ -26,9 +28,11 @@ interface MenuSnapshot {
 /** 玻璃开始菜单面板（OC-20261030-003 任务 C；sir 反馈迭代：收藏制）。
  *  普通模式 = menu.json 收藏列表（可右键移除）；⊕ 进入添加模式 = 全量目录点选添加。
  *  展开不等枚举/图标：立即显示 + 占位块，400ms 轮询补齐（只在面板打开时轮询）。
+ *  OC-20261206-001 K2：搜索框右侧「⟳」手动重扫目录；后端另有展开时 10 分钟阈值自动重扫。
+ *  轮询持续到 ready && icons_done && !scanning，因此自动重扫的结果也能无感到达。
  *  启动走 menu_launch：失败（Err）不关面板、提示可见——修复「点图标没反应」。 */
 function MenuApp() {
-  const [snap, setSnap] = useState<MenuSnapshot>({ ready: false, icons_done: false, apps: [], pinned: [] });
+  const [snap, setSnap] = useState<MenuSnapshot>({ ready: false, icons_done: false, scanning: false, apps: [], pinned: [] });
   const [q, setQ] = useState("");
   const [addMode, setAddMode] = useState(false);
   const [notice, setNotice] = useState("");
@@ -36,9 +40,12 @@ function MenuApp() {
   // v0.5：关机/重启二次确认（3s 倒计时，超时自动取消）——sir 误触不能丢工作
   const [confirming, setConfirming] = useState<"shutdown" | "reboot" | null>(null);
   const [countdown, setCountdown] = useState(3);
+  // OC-20261206-001 K2：手动刷新后重新拉起轮询（自增即重跑下面的 effect）。
+  const [pollSeq, setPollSeq] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  // 条目/图标拉取：打开即取一次；枚举或图标未完就 400ms 轮询，完成后停止
+  // 条目/图标拉取：打开即取一次；枚举或图标未完 / 有扫描在跑就 400ms 轮询，完成后停止
   useEffect(() => {
     let stopped = false;
     let timer = 0;
@@ -47,7 +54,8 @@ function MenuApp() {
         .then((r) => {
           if (stopped) return;
           setSnap(r);
-          if (!r.ready || !r.icons_done) timer = window.setTimeout(tick, 400);
+          setRefreshing(!!r.scanning);
+          if (!r.ready || !r.icons_done || r.scanning) timer = window.setTimeout(tick, 400);
         })
         .catch(() => {
           if (!stopped) timer = window.setTimeout(tick, 400);
@@ -58,7 +66,7 @@ function MenuApp() {
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, []);
+  }, [pollSeq]);
 
   // Esc 收回（面板持焦点才有键盘，无需全局钩子）
   useEffect(() => {
@@ -153,6 +161,22 @@ function MenuApp() {
       .catch((e) => flash(`移除失败：${e}`));
   };
 
+  // OC-20261206-001 K2：手动重扫目录。命令返回时扫描已启动（或已完成），
+  // 自增 pollSeq 让上面的轮询 effect 重新跑到扫描结束，新装软件即可出现在列表。
+  const refresh = () => {
+    setRefreshing(true);
+    setNotice("正在重新扫描应用列表…");
+    invoke<boolean>("menu_refresh")
+      .then((started) => {
+        if (!started) setNotice("正在扫描中，请稍候…");
+      })
+      .catch((e) => {
+        setRefreshing(false);
+        flash(`刷新失败：${e}`);
+      })
+      .finally(() => setPollSeq((n) => n + 1));
+  };
+
   const list = addMode ? catalogFiltered : pinnedApps;
 
   return (
@@ -172,6 +196,17 @@ function MenuApp() {
           onMouseDown={() => setAddMode((m) => !m)}
         >
           {addMode ? "✓" : "＋"}
+        </button>
+        <button
+          className="menu-add-btn"
+          title="刷新应用列表（新装的软件点这里）"
+          disabled={refreshing}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            refresh();
+          }}
+        >
+          {refreshing ? "…" : "⟳"}
         </button>
         <button
           className="menu-add-btn menu-power-btn"

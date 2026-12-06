@@ -73,9 +73,18 @@ static MENU: RwLock<Option<Vec<MenuApp>>> = RwLock::new(None);
 static ICONS: RwLock<Option<HashMap<String, IconData>>> = RwLock::new(None);
 static ENUM_DONE: AtomicBool = AtomicBool::new(false);
 static EXTRACT_DONE: AtomicBool = AtomicBool::new(false);
-static EXTRACT_STARTED: AtomicBool = AtomicBool::new(false);
+/// OC-20261206-001 K2：是否有一次目录扫描正在后台跑（取代旧的一次性 latch EXTRACT_STARTED）。
+static SCAN_RUNNING: AtomicBool = AtomicBool::new(false);
+/// 上次**成功完成**枚举的时刻；自动增量重扫以此判新旧。
+static LAST_SCAN_OK: LazyLock<std::sync::Mutex<Option<std::time::Instant>>> =
+    LazyLock::new(|| std::sync::Mutex::new(None));
 static LOG_PATH: LazyLock<std::sync::Mutex<Option<PathBuf>>> =
     LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// 展开时距上次成功枚举超过这个阈值就后台重扫一次（OC-20261206-001 K2）。
+/// 10 分钟：新装软件「等一会儿或点刷新」就能进目录，又不至于每次展开都全量枚举
+/// （枚举 + 图标提取有成本）。
+pub const CATALOG_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct MenuApp {
@@ -321,115 +330,180 @@ fn guid_from_str(s: &str) -> Result<windows::core::GUID, std::num::ParseIntError
     u128::from_str_radix(&hex, 16).map(windows::core::GUID::from_u128)
 }
 
+/// 纯函数：展开时是否需要自动增量重扫（从未成功枚举过，或距上次成功已超 CATALOG_TTL）。
+fn should_auto_rescan(last_ok: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last_ok.is_none_or(|t| now.saturating_duration_since(t) >= CATALOG_TTL)
+}
+
+/// 启动一次后台目录扫描（枚举 + 图标）。已有扫描在跑则跳过并返回 false。
+///
+/// OC-20261206-001 K2：旧实现是一次性 latch（EXTRACT_STARTED），首次展开后再也不枚举，
+/// 新装软件永远进不了目录。现在扫描可重入：`refresh_catalog`（手动刷新）与
+/// `ensure_catalog`（展开时过期自动重扫）都走这里，复用同一套枚举 + 图标提取。
+fn spawn_scan(reason: &str) -> bool {
+    if SCAN_RUNNING.swap(true, Ordering::SeqCst) {
+        log(&format!("scan skipped ({reason}): already running"));
+        return false;
+    }
+    // 图标未完标志先落下：前端轮询据此继续拉快照，直到本次扫描完成。
+    EXTRACT_DONE.store(false, Ordering::SeqCst);
+    let reason = reason.to_string();
+    std::thread::Builder::new()
+        .name("glassdesk-menu-enum".into())
+        .spawn(move || {
+            // 线程无论如何退出（含 panic）都释放运行标志，否则一次失败就永远不再重扫。
+            struct ScanGuard;
+            impl Drop for ScanGuard {
+                fn drop(&mut self) {
+                    SCAN_RUNNING.store(false, Ordering::SeqCst);
+                }
+            }
+            let _guard = ScanGuard;
+            unsafe { catalog_scan(&reason) };
+        })
+        .expect("spawn menu enum");
+    true
+}
+
 /// 首次展开时启动枚举 + 图标提取（后台单线程：名称先落 MENU（面板即刻出网格），
 /// 图标随后在同一 COM 线程内逐条补——**用枚举手里的 IShellItem 直接取 factory**，
 /// 不走「解析名 → SHCreateItemFromParsingName」二次解析（141/180 失败的教训）。
-fn ensure_started() {
-    if EXTRACT_STARTED.swap(true, Ordering::SeqCst) {
+///
+/// OC-20261206-001 K2：展开时若距上次成功枚举超过 CATALOG_TTL，后台重扫一次。
+fn ensure_catalog() {
+    if SCAN_RUNNING.load(Ordering::SeqCst) {
         return;
     }
-    std::thread::Builder::new()
-        .name("glassdesk-menu-enum".into())
-        .spawn(|| unsafe {
-            let t0 = std::time::Instant::now();
-            let _ = std::fs::create_dir_all(&*ICON_CACHE_DIR);
-            if ICONS.read().map(|g| g.is_none()).unwrap_or(true) {
-                if let Ok(mut g) = ICONS.write() {
-                    *g = Some(HashMap::new());
-                }
-            }
-            // 枚举（保留 IShellItem 用于同线程提取）
-            let items = com_enum_items();
-            let apps: Vec<MenuApp> = items
-                .iter()
-                .map(|e| MenuApp {
-                    id: format!("m{:016x}", hash_str(&e.parsing)),
-                    name: e.name.clone(),
-                    path: resolve_launch_path(&e.parsing, &e.aumid, &e.parent_rel),
-                    icon: None,
-                })
-                .collect();
-            log(&format!(
-                "enum done: {} apps in {}ms",
-                apps.len(),
-                t0.elapsed().as_millis()
-            ));
-            if let Ok(mut g) = MENU.write() {
-                *g = Some(apps);
-            }
-            ENUM_DONE.store(true, Ordering::SeqCst);
-            seed_pinned(&items);
+    let last_ok = LAST_SCAN_OK.lock().ok().and_then(|g| *g);
+    if should_auto_rescan(last_ok, std::time::Instant::now()) {
+        spawn_scan("expand");
+    }
+}
 
-            // 图标：磁盘缓存优先，缺失的用手里 IShellItem 现场提取
-            let mut extracted = 0usize;
-            let mut cached = 0usize;
-            let mut failed = 0usize;
-            for (idx, e) in items.iter().enumerate() {
-                let key = cache_key(&e.parsing);
-                let id = format!("m{:016x}", hash_str(&e.parsing));
-                if let Ok(g) = ICONS.read() {
-                    if let Some(map) = g.as_ref() {
-                        if map.contains_key(&key) {
-                            apply_icon(&id, key);
-                            cached += 1;
-                            continue;
-                        }
-                    }
-                }
-                let disk = ICON_CACHE_DIR.join(format!("i{:016x}.bin", hash_str(&key)));
-                let icon = match load_disk_icon(&disk) {
-                    Some(d) => {
-                        cached += 1;
-                        d
-                    }
-                    None => match e
-                        .item
-                        .as_ref()
-                        .and_then(|it| it.cast::<windows::Win32::UI::Shell::IShellItemImageFactory>().ok())
-                        .and_then(|f| {
-                            f.GetImage(
-                                windows::Win32::Foundation::SIZE { cx: 48, cy: 48 },
-                                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
-                            )
-                            .ok()
-                        })
-                        .and_then(|hbmp| {
-                            let d = crate::dock::bitmap_to_rgba(hbmp);
-                            let _ = windows::Win32::Graphics::Gdi::DeleteObject(hbmp.into());
-                            d
-                        }) {
-                        Some(d) => {
-                            extracted += 1;
-                            save_disk_icon(&disk, &d);
-                            d
-                        }
-                        None => {
-                            failed += 1;
-                            if failed <= 5 {
-                                log(&format!("icon extract failed: '{}' ({})", e.name, e.parsing));
-                            }
-                            continue;
-                        }
-                    },
-                };
-                if let Ok(mut g) = ICONS.write() {
-                    if let Some(map) = g.as_mut() {
-                        map.insert(key.clone(), icon);
-                    }
-                }
-                apply_icon(&id, key);
-                if idx % 50 == 0 {
-                    log(&format!("icon progress {}/{}", idx + 1, items.len()));
+/// 目录扫描主体（在专用 COM 线程内执行）。
+unsafe fn catalog_scan(reason: &str) {
+    let t0 = std::time::Instant::now();
+    log(&format!("scan start ({reason})"));
+    let _ = std::fs::create_dir_all(&*ICON_CACHE_DIR);
+    if ICONS.read().map(|g| g.is_none()).unwrap_or(true) {
+        if let Ok(mut g) = ICONS.write() {
+            *g = Some(HashMap::new());
+        }
+    }
+    // 枚举（保留 IShellItem 用于同线程提取）
+    let items = com_enum_items();
+    // 重扫时图标先用内存缓存回填，避免新列表先出一屏占位块再逐个补齐。
+    let cached_icon = |parsing: &str| {
+        ICONS
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref()?.get(&cache_key(parsing)).cloned())
+    };
+    let apps: Vec<MenuApp> = items
+        .iter()
+        .map(|e| MenuApp {
+            id: format!("m{:016x}", hash_str(&e.parsing)),
+            name: e.name.clone(),
+            path: resolve_launch_path(&e.parsing, &e.aumid, &e.parent_rel),
+            icon: cached_icon(&e.parsing),
+        })
+        .collect();
+    log(&format!(
+        "enum done: {} apps in {}ms",
+        apps.len(),
+        t0.elapsed().as_millis()
+    ));
+    if let Ok(mut g) = MENU.write() {
+        *g = Some(apps);
+    }
+    ENUM_DONE.store(true, Ordering::SeqCst);
+    seed_pinned(&items);
+
+    // 图标：磁盘缓存优先，缺失的用手里 IShellItem 现场提取
+    let mut extracted = 0usize;
+    let mut cached = 0usize;
+    let mut failed = 0usize;
+    for (idx, e) in items.iter().enumerate() {
+        let key = cache_key(&e.parsing);
+        let id = format!("m{:016x}", hash_str(&e.parsing));
+        if let Ok(g) = ICONS.read() {
+            if let Some(map) = g.as_ref() {
+                if map.contains_key(&key) {
+                    apply_icon(&id, key);
+                    cached += 1;
+                    continue;
                 }
             }
-            EXTRACT_DONE.store(true, Ordering::SeqCst);
-            log(&format!(
-                "icon extract done: {} items (fresh_extracted={extracted} cache_hit={cached} failed={failed}) in {}ms",
-                items.len(),
-                t0.elapsed().as_millis()
-            ));
-        })
-        .expect("spawn menu enum");
+        }
+        let disk = ICON_CACHE_DIR.join(format!("i{:016x}.bin", hash_str(&key)));
+        let icon = match load_disk_icon(&disk) {
+            Some(d) => {
+                cached += 1;
+                d
+            }
+            None => match e
+                .item
+                .as_ref()
+                .and_then(|it| {
+                    it.cast::<windows::Win32::UI::Shell::IShellItemImageFactory>()
+                        .ok()
+                })
+                .and_then(|f| {
+                    f.GetImage(
+                        windows::Win32::Foundation::SIZE { cx: 48, cy: 48 },
+                        SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
+                    )
+                    .ok()
+                })
+                .and_then(|hbmp| {
+                    let d = crate::dock::bitmap_to_rgba(hbmp);
+                    let _ = windows::Win32::Graphics::Gdi::DeleteObject(hbmp.into());
+                    d
+                }) {
+                Some(d) => {
+                    extracted += 1;
+                    save_disk_icon(&disk, &d);
+                    d
+                }
+                None => {
+                    failed += 1;
+                    if failed <= 5 {
+                        log(&format!(
+                            "icon extract failed: '{}' ({})",
+                            e.name, e.parsing
+                        ));
+                    }
+                    continue;
+                }
+            },
+        };
+        if let Ok(mut g) = ICONS.write() {
+            if let Some(map) = g.as_mut() {
+                map.insert(key.clone(), icon);
+            }
+        }
+        apply_icon(&id, key);
+        if idx % 50 == 0 {
+            log(&format!("icon progress {}/{}", idx + 1, items.len()));
+        }
+    }
+    EXTRACT_DONE.store(true, Ordering::SeqCst);
+    if let Ok(mut g) = LAST_SCAN_OK.lock() {
+        *g = Some(std::time::Instant::now());
+    }
+    log(&format!(
+        "icon extract done: {} items (fresh_extracted={extracted} cache_hit={cached} failed={failed}) in {}ms",
+        items.len(),
+        t0.elapsed().as_millis()
+    ));
+}
+
+/// OC-20261206-001 K2：手动刷新目录（前端「刷新」按钮 → `menu_refresh` 命令）。
+///
+/// 复用同一套枚举 + 图标提取（不另起一套）：重新枚举 AppsFolder 并整体替换 MENU / 回填
+/// ICONS；已有扫描在跑则跳过（返回 false），调用方照常轮询快照即可拿到结果。
+pub fn refresh_catalog() -> bool {
+    spawn_scan("manual")
 }
 
 fn hash_str(s: &str) -> u64 {
@@ -533,7 +607,7 @@ pub fn toggle(app: &tauri::AppHandle) {
         log("panel hide (toggle)");
         return;
     }
-    ensure_started();
+    ensure_catalog();
     // 定位：dock 左端上方（物理坐标，显示器内夹紧）。
     // 热路径优化：dock 没动就跳过 SetWindowPos（二次展开 ≤50ms 判据的敏感项）。
     let t_toggle = std::time::Instant::now();
@@ -643,6 +717,30 @@ fn panel_geometry(
     Some((x, y, w, h, scale))
 }
 
+/// OC-20261206-001 K1：显示拓扑变化 / 窗口归位时，面板若正开着就按当前几何立刻重摆
+/// （隐藏中只由调用方清锚点缓存，下次展开自然重算）。
+pub fn reposition_if_visible(app: &tauri::AppHandle) -> Result<(), String> {
+    let Some(win) = panel(app) else {
+        return Ok(());
+    };
+    if !win.is_visible().unwrap_or(false) {
+        return Ok(());
+    }
+    let Some((x, y, w, h, scale)) = app
+        .get_webview_window("dock")
+        .and_then(|d| panel_geometry(&d, &win))
+    else {
+        return Ok(());
+    };
+    // 先 set_size 再 set_position：set_size 保持左上角，顺序反了会先挪再缩。
+    let _ = win.set_size(PhysicalSize::new(w, h));
+    if let Ok(mut l) = LAST_ANCHOR.lock() {
+        *l = Some((x, y, w, h, scale.to_bits()));
+    }
+    win.set_position(tauri::PhysicalPosition::new(x, y))
+        .map_err(|e| e.to_string())
+}
+
 /// 面板逻辑尺寸 → 目标屏物理尺寸（纯函数，供单测锁定 DPI 自适应口径）。
 fn panel_physical_size(scale: f64) -> (u32, u32) {
     let s = scale.max(0.25);
@@ -664,6 +762,31 @@ mod tests {
         assert_eq!(panel_physical_size(1.25), (450, 600));
         // 防异常 scale 产生零/负尺寸。
         assert_eq!(panel_physical_size(0.0), (90, 120));
+    }
+
+    /// OC-20261206-001 K2：自动增量重扫策略——从未扫过要扫；10 分钟内不扫；超过要扫。
+    #[test]
+    fn auto_rescan_only_after_ttl() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        assert!(should_auto_rescan(None, now), "从未成功枚举过 → 扫");
+        assert!(
+            !should_auto_rescan(Some(now - Duration::from_secs(60)), now),
+            "刚扫过 1 分钟 → 不扫（不得每次展开都全量枚举）"
+        );
+        assert!(
+            !should_auto_rescan(Some(now - CATALOG_TTL + Duration::from_secs(1)), now),
+            "未到阈值 → 不扫"
+        );
+        assert!(
+            should_auto_rescan(Some(now - CATALOG_TTL), now),
+            "到阈值 → 扫"
+        );
+        assert!(should_auto_rescan(
+            Some(now - Duration::from_secs(3600)),
+            now
+        ));
+        assert_eq!(CATALOG_TTL, Duration::from_secs(600), "阈值 10 分钟");
     }
 }
 
@@ -898,6 +1021,8 @@ pub fn launch_from_menu(path: &str) -> Result<(), String> {
 pub struct MenuSnapshot {
     pub ready: bool,
     pub icons_done: bool,
+    /// OC-20261206-001 K2：是否有一次目录扫描正在进行（前端据此继续轮询）。
+    pub scanning: bool,
     pub apps: Vec<MenuApp>,
     pub pinned: Vec<String>,
 }
@@ -907,6 +1032,7 @@ pub fn snapshot() -> MenuSnapshot {
     MenuSnapshot {
         ready: ENUM_DONE.load(Ordering::SeqCst),
         icons_done: EXTRACT_DONE.load(Ordering::SeqCst),
+        scanning: SCAN_RUNNING.load(Ordering::SeqCst),
         pinned: pinned_paths(),
         apps,
     }
@@ -941,7 +1067,7 @@ pub fn probe_resolved(name: &str) -> Vec<(String, String)> {
 /// 首次调用时懒启动目录枚举 + 图标提取（与面板展开共用同一条后台线程，
 /// EXTRACT_STARTED 去重；只为让 transient 反查能拿到 friendly name / 图标）。
 pub fn ensure_catalog_started() {
-    ensure_started();
+    ensure_catalog();
 }
 
 /// 目录条目（含 icon 字段快照）。内部诊断/反查用。
@@ -985,7 +1111,7 @@ pub fn all_pinned_paths() -> Vec<String> {
 
 /// 触发目录枚举（探针诊断用：独立进程内不方便起 watcher，直接跑一次枚举）。
 pub fn probe_catalog_stats() -> (usize, usize) {
-    ensure_started();
+    ensure_catalog();
     let apps = MENU.read().ok().and_then(|g| g.clone()).unwrap_or_default();
     (apps.len(), apps.iter().filter(|a| a.icon.is_some()).count())
 }

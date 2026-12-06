@@ -245,10 +245,17 @@ pub fn menu_hide(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// 任务 C：面板条目 + 图标快照（前端 400ms 轮询直至 ready && icons_done）。
+/// 任务 C：面板条目 + 图标快照（前端 400ms 轮询直至 ready && icons_done && !scanning）。
 #[tauri::command]
 pub fn get_menu_apps() -> Result<menu::MenuSnapshot, String> {
     Ok(menu::snapshot())
+}
+
+/// OC-20261206-001 K2：手动刷新开始菜单目录（重新枚举 AppsFolder + 回填图标）。
+/// 返回 false = 已有扫描在进行（本次跳过，前端照常轮询即可）。
+#[tauri::command]
+pub fn menu_refresh() -> Result<bool, String> {
+    Ok(menu::refresh_catalog())
 }
 
 /// 任务 C（sir 反馈迭代）：添加收藏 → 返回最新 pinned path 列表。

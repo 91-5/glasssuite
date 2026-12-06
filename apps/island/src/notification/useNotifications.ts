@@ -1,9 +1,16 @@
-/** 通知摘要条：只保留最近一条，显示 6s 后自动回到常态（媒体/时钟）。 */
+/** 通知摘要条：只保留最近一条，显示 5s 后自动消失（OC-20261206-001 K3）。 */
 import { useEffect, useState } from "react";
 import { EVENTS, subscribe, type NotificationItem } from "@glasssuite/ipc-types";
 
-const VISIBLE_MS = 6_000;
+/** 消息通知岛显示时长（sir 约定：弹出 5 秒后消失）。 */
+const VISIBLE_MS = 5_000;
 
+/**
+ * 收起态消息通知岛的数据源：收到 `notification` 事件即显示，VISIBLE_MS 后自动清空。
+ *
+ * 多条连续通知的策略：**后来覆盖前者**——每次事件替换当前条目，计时器随条目重置
+ * （effect 依赖 item，新条目到来时先清旧计时器再起新的），所以最后一条总能完整显示 5 秒。
+ */
 export function useNotifications(): NotificationItem | null {
   const [item, setItem] = useState<NotificationItem | null>(null);
 
@@ -16,43 +23,6 @@ export function useNotifications(): NotificationItem | null {
   }, [item]);
 
   return item;
-}
-
-/** 通知流的原始缓冲上限（内存显示用，不落盘；渲染时再做同日同源去重）。 */
-const STREAM_CAP = 100;
-
-/**
- * 展开面板的**通知流**（OC-20261113-001 P2 的 L1 呈现通道）。
- *
- * 只在内存里保留最近 STREAM_CAP 条摘要（应用名 + 截断标题 + 时间——后端
- * 本来就不发正文）；「同日同类只展示最新一条」的归并在渲染侧做，事件层
- * 保持无损，改展示策略不用回炉后端。
- */
-export function useNotificationStream(): NotificationItem[] {
-  const [items, setItems] = useState<NotificationItem[]>([]);
-
-  useEffect(
-    () =>
-      subscribe<NotificationItem>(EVENTS.notification, (item) => {
-        setItems((prev) => [item, ...prev].slice(0, STREAM_CAP));
-      }),
-    [],
-  );
-
-  return items;
-}
-
-/** 通知摘要去重：同日（本地日历日）同源只保留最新一条。 */
-export function latestPerDayApp(items: NotificationItem[]): NotificationItem[] {
-  const seen = new Set<string>();
-  const out: NotificationItem[] = [];
-  for (const item of items) {
-    const key = `${new Date(item.arrivedAt).toDateString()}|${item.app}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(item);
-  }
-  return out;
 }
 
 /**

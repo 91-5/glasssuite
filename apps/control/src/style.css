@@ -44,6 +44,18 @@ body { background: #f5f6f8; color: #1c1f24; }
 .foot { display: flex; flex-direction: column; gap: 8px; align-items: center; }
 .hint { font-size: 11px; color: #a6acb5; }
 .hint.err { color: #d13438; }
+/* OC-20261206-001 K1：目标屏 / 窗口归位 行 */
+.display-rows { flex: none; }
+.select {
+  font: inherit; font-size: 12px; color: #1c1f24; background: #fff;
+  border: 1px solid #d6dae0; border-radius: 8px; padding: 6px 8px; max-width: 260px;
+}
+.select:disabled { opacity: .6; }
+.btn {
+  font: inherit; font-size: 12px; font-weight: 600; color: #fff; background: #2f6fdb;
+  border: none; border-radius: 8px; padding: 7px 14px; cursor: pointer; flex: none;
+}
+.btn:disabled { opacity: .6; cursor: default; }
 /* OC-20261118-003 §2.3：热键注册失败 / 意图实况背离的橙色告警条 */
 .warn {
   font-size: 12px; color: #9a5b00; background: #fff4e0;

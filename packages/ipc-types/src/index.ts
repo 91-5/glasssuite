@@ -91,6 +91,14 @@ export const COMMANDS = {
   controlSetDock: "control_set_dock",
   controlSetIcons: "control_set_icons",
   controlSetTaskbar: "control_set_taskbar",
+  /** OC-20261206-001 K1：窗口归位（一键把所有窗口按目标屏重摆）。 */
+  windowRehome: "window_rehome",
+  /** OC-20261206-001 K1：显示器列表 + 当前目标屏。 */
+  displayMonitors: "display_monitors",
+  /** OC-20261206-001 K1：设置目标屏（null = 跟随 Windows 主屏），后端随即重摆。 */
+  settingsSetTargetMonitor: "settings_set_target_monitor",
+  /** OC-20261206-001 K2：开始菜单目录手动重扫。 */
+  menuRefresh: "menu_refresh",
 } as const;
 
 /**
@@ -233,6 +241,8 @@ export interface Settings {
   /** 系统通知摘要读取，默认关闭。 */
   notifications?: { enabled: boolean; uiaFallback?: boolean };
   dock?: { autoHide: boolean };
+  /** OC-20261206-001 K1：目标屏记忆（控制页专用 IPC 修改；岛整份保存时后端回填）。 */
+  display?: { targetMonitor?: string | null };
 }
 
 export async function getSettings(): Promise<Settings> {
@@ -645,3 +655,58 @@ export const controlSetIcons = (hidden: boolean) =>
 /** 系统任务栏 隐藏/显示。 */
 export const controlSetTaskbar = (hidden: boolean) =>
   setControlField(COMMANDS.controlSetTaskbar, "hidden", hidden);
+
+// ---------------------------------------------------------------------------
+// 显示器目标屏 / 窗口归位（OC-20261206-001 K1）
+// ---------------------------------------------------------------------------
+
+/** 一台显示器（控制页下拉用）。`name` 为设备名（如 `\\.\DISPLAY1`）。 */
+export interface DisplayMonitor {
+  name: string | null;
+  primary: boolean;
+  width: number;
+  height: number;
+  /** 是否为当前生效的目标屏。 */
+  target: boolean;
+}
+
+/** 目标屏状态：`target` 为 null = 跟随 Windows 主屏。 */
+export interface DisplayTargetState {
+  monitors: DisplayMonitor[];
+  target: string | null;
+}
+
+export async function displayMonitors(): Promise<DisplayTargetState> {
+  return invoke<DisplayTargetState>(COMMANDS.displayMonitors);
+}
+
+/** 记忆目标屏（null = 跟随 Windows 主屏）；后端写盘并立即按新目标屏重摆。 */
+export async function settingsSetTargetMonitor(
+  monitor: string | null,
+): Promise<{ targetMonitor: string | null }> {
+  return invoke<{ targetMonitor: string | null }>(COMMANDS.settingsSetTargetMonitor, { monitor });
+}
+
+/** 窗口归位：一键把 island / dock / startmenu 按目标屏重摆。 */
+export async function windowRehome(): Promise<void> {
+  await invoke(COMMANDS.windowRehome);
+}
+
+// ---------------------------------------------------------------------------
+// 开始菜单目录刷新（OC-20261206-001 K2）
+// ---------------------------------------------------------------------------
+
+/** `get_menu_apps` 快照（与 Rust `MenuSnapshot` 对应）。 */
+export interface MenuSnapshot {
+  ready: boolean;
+  icons_done: boolean;
+  /** 有扫描在进行（前端继续轮询直到 false）。 */
+  scanning: boolean;
+  apps: { id: string; name: string; path: string; icon: { w: number; h: number; rgba: string } | null }[];
+  pinned: string[];
+}
+
+/** 手动重扫开始菜单目录；false = 已有扫描在进行（跳过）。 */
+export async function menuRefresh(): Promise<boolean> {
+  return invoke<boolean>(COMMANDS.menuRefresh);
+}

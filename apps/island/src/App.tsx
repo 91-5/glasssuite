@@ -12,7 +12,8 @@ import { useLyrics } from "./hooks/useLyrics";
 import { useInsight } from "./hooks/useInsight";
 import { SettingsForm } from "./panel/Settings";
 import { useSettings } from "./hooks";
-import { useNotificationStream, usePrivacyNotice } from "./notification/useNotifications";
+import { useNotifications, usePrivacyNotice } from "./notification/useNotifications";
+import { NotificationIsland } from "./notification/NotificationIsland";
 
 /**
  * 灵动岛主组件（形态与交互移植自 glasspill v0.2.x，视觉零改动）。
@@ -42,7 +43,7 @@ export default function App() {
   const { status: network, history: networkHistory } = useNetwork();
   const lyrics = useLyrics();
   const insight = useInsight();
-  const notifications = useNotificationStream();
+  const notification = useNotifications();
   const settings = useSettings();
   // 首启一次性隐私提示：开启「系统通知摘要」时明示只本地读取、不上报
   // （002 D2 的合规项；只在首次显示，之后 localStorage 记住）。
@@ -197,7 +198,6 @@ export default function App() {
           network={network}
           networkHistory={networkHistory}
           lyrics={lyrics}
-          notifications={notifications}
           onExpand={() => setMode("expanded")}
           onControl={onControl}
           onSeek={onSeek}
@@ -234,6 +234,15 @@ export default function App() {
             本软件只在本地读取进程列表用于 Dock 图标，不上报任何数据；AI 仅在你自己配置端点与密钥后才会联网。
           </p>
         </div>
+      )}
+
+      {/* 独立消息通知岛（OC-20261206-001 K3）：收到系统通知即在本岛正下方弹出，5s 后消失；
+          只在收起/悬停态显示——展开态面板铺满整窗，没有「原岛下方」可言。 */}
+      {notification && mode !== "expanded" && (
+        <NotificationIsland
+          item={notification}
+          belowInsight={Boolean(insight && !muted)}
+        />
       )}
 
       {/* 岛只展示 AI 归纳结果（通知摘要 / 主动建议）。

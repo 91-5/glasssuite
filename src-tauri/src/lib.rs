@@ -86,6 +86,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             // shell（岛几何）
             shell::fit_island,
+            // OC-20261206-001 K1：显示拓扑 / 目标屏 / 窗口归位
+            shell::window_rehome,
+            shell::display_monitors,
+            settings::settings_set_target_monitor,
             // 设置
             settings::settings_get,
             settings::settings_update,
@@ -126,6 +130,8 @@ pub fn run() {
             dock::api::menu_toggle,
             dock::api::menu_hide,
             dock::api::get_menu_apps,
+            // OC-20261206-001 K2：开始菜单目录手动刷新
+            dock::api::menu_refresh,
             dock::api::menu_add,
             dock::api::menu_remove,
             dock::api::menu_launch,
@@ -196,6 +202,10 @@ pub fn run() {
             shell::create_windows(&handle)?;
             shell::create_dock_windows(&handle)?;
             winplat::log::log("窗口就绪：island + dock + startmenu");
+
+            // OC-20261206-001 K1：显示拓扑监视（断电重接 / 切主屏 → 按目标屏重摆全部窗口）。
+            // 必须在窗口都建好之后启动（枚举显示器要借 island 窗口）。
+            shell::spawn_display_watch(&handle);
 
             // OC-20261118-002：窗口创建后应用持久化的四开关（岛/Dock 初始可见态）。
             // 必须在 create_windows 之后，否则 get_webview_window 返回 None。

@@ -76,6 +76,19 @@ impl Default for ControlSettings {
     }
 }
 
+/// 显示器配置（OC-20261206-001 K1）。
+///
+/// `target_monitor` 默认 **None = 跟随 Windows 主屏**（与历史行为一致）。用户在控制页
+/// 选过目标屏后记下该屏的设备名（如 `\\.\DISPLAY1`，Windows 对同一显示输出口的稳定标识）；
+/// 主屏断电重接后 Windows 可能改判「谁是主屏」，此时岛 / 开始菜单仍回到用户认定的那块屏；
+/// 该屏不在了（真的拔掉）才退回 Windows 主屏。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DisplaySettings {
+    /// 目标屏设备名；`None` = 跟随 Windows 主屏。
+    pub target_monitor: Option<String>,
+}
+
 /// 应用配置。所有字段都有默认值：缺键 = 用默认（关闭）。
 ///
 /// 硬约束 12：天气坐标、网络探测地址、AI `base_url`、歌词源，首启模板里**全部为 null**。
@@ -124,6 +137,9 @@ pub struct Settings {
     /// 控制中心四开关（OC-20261118-002）。
     #[serde(default)]
     pub control: ControlSettings,
+    /// 显示器目标屏记忆（OC-20261206-001 K1）。
+    #[serde(default)]
+    pub display: DisplaySettings,
 }
 
 /// 配置文件名。放在 `%APPDATA%\com.glasssuite.app\` 下。
@@ -197,6 +213,14 @@ fn preserve_control(mut next: Settings, current: &Settings) -> Settings {
     next
 }
 
+/// OC-20261206-001 K1：与 control 段同理——岛前端的 Settings 没有 display 段，整份保存会把
+/// 用户在控制页选定的目标屏刷回 None。用当前内存态回填；目标屏只经 `settings_set_target_monitor`
+/// 专用 IPC 修改。
+fn preserve_display(mut next: Settings, current: &Settings) -> Settings {
+    next.display = current.display.clone();
+    next
+}
+
 /// 前端保存配置：写回文件 + 更新 managed state + 应用运行时，一次调用全部完成。
 ///
 /// 写盘失败时不动内存态并返回 `Err`（前端提示保存失败）；成功则新配置即刻生效，
@@ -216,6 +240,7 @@ pub async fn settings_update<R: tauri::Runtime>(
     // 静默把四开关刷回默认。这里用当前内存态的 control 段回填 next，再写盘。
     // 控制页自己的四开关走 control_set_* 专用 IPC，不经过本命令，互不干扰。
     let next = preserve_control(next, &store.lock().unwrap());
+    let next = preserve_display(next, &store.lock().unwrap());
 
     persist(&data_dir(), &next)?;
 
@@ -230,9 +255,67 @@ pub async fn settings_update<R: tauri::Runtime>(
     Ok(next)
 }
 
+/// OC-20261206-001 K1：设置目标屏（`None` = 跟随 Windows 主屏）并写盘，随后立刻把所有
+/// 窗口按新目标屏重摆（否则要等下一次拓扑变化才生效）。
+#[tauri::command]
+pub fn settings_set_target_monitor(
+    app: tauri::AppHandle,
+    store: tauri::State<'_, Mutex<Settings>>,
+    monitor: Option<String>,
+) -> Result<DisplaySettings, String> {
+    // 空串视为 None：前端下拉的「跟随主屏」选项值为空串。
+    let monitor = monitor.filter(|s| !s.trim().is_empty());
+    let next = {
+        let mut guard = store.lock().unwrap();
+        guard.display.target_monitor = monitor;
+        guard.clone()
+    };
+    persist(&data_dir(), &next)?;
+    winplat::log::log(&format!(
+        "settings: target_monitor={:?}",
+        next.display.target_monitor.as_deref().map(|_| "<set>")
+    ));
+    if let Err(e) = crate::shell::rehome_all(&app) {
+        winplat::log::log(&format!("settings: 目标屏变更后重摆失败: {e}"));
+    }
+    Ok(next.display)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn island_save_preserves_current_display_section() {
+        // OC-20261206-001 K1：岛整份保存不得冲掉控制页选定的目标屏。
+        let mut current = Settings::default();
+        current.display.target_monitor = Some(r"\\.\DISPLAY2".into());
+        let merged = preserve_display(Settings::default(), &current);
+        assert_eq!(merged.display, current.display);
+        // 默认：无目标屏 = 跟随 Windows 主屏（与历史行为一致）。
+        assert_eq!(Settings::default().display, DisplaySettings::default());
+        assert!(Settings::default().display.target_monitor.is_none());
+    }
+
+    #[test]
+    fn display_section_round_trips_and_absent_key_means_default() {
+        let dir = std::env::temp_dir().join("gs-settings-display");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            load(&dir).display,
+            DisplaySettings::default(),
+            "缺键 = 跟随主屏"
+        );
+        let mut s = Settings::default();
+        s.display.target_monitor = Some(r"\\.\DISPLAY2".into());
+        persist(&dir, &s).unwrap();
+        assert_eq!(
+            load(&dir).display.target_monitor.as_deref(),
+            Some(r"\\.\DISPLAY2")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn control_section_defaults_and_persists() {

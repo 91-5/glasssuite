@@ -7,8 +7,12 @@ import {
   controlSetIcons,
   controlSetIsland,
   controlSetTaskbar,
+  displayMonitors,
+  settingsSetTargetMonitor,
+  windowRehome,
   type ControlLiveStatus,
   type ControlSettings,
+  type DisplayTargetState,
 } from "@glasssuite/ipc-types";
 
 // OC-20261118-002：四开关接真实 IPC（写 settings.json + 生效）。
@@ -72,15 +76,48 @@ export default function App() {
   const [hotkeyOk, setHotkeyOk] = useState<boolean | null>(null);
   const [busy, setBusy] = useState<Key | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // OC-20261206-001 K1：目标屏 + 窗口归位。
+  const [display, setDisplay] = useState<DisplayTargetState | null>(null);
+  const [displayBusy, setDisplayBusy] = useState(false);
 
-  // 首次加载：读真实状态 + 实况 + 热键注册状态。
+  // 首次加载：读真实状态 + 实况 + 热键注册状态 + 显示器/目标屏。
   useEffect(() => {
     controlGetState()
       .then(setState)
       .catch((e) => setError(`读取状态失败：${String(e)}`));
     controlLiveStatus().then(setLive).catch(() => {});
     controlHotkeyStatus().then(setHotkeyOk).catch(() => {});
+    displayMonitors().then(setDisplay).catch(() => {});
   }, []);
+
+  /** 目标屏：空串 = 跟随 Windows 主屏（默认）。后端写盘并立即重摆。 */
+  const pickTarget = useCallback(async (name: string) => {
+    if (displayBusy) return;
+    setDisplayBusy(true);
+    setError(null);
+    try {
+      await settingsSetTargetMonitor(name || null);
+      setDisplay(await displayMonitors());
+    } catch (e) {
+      setError(`设置目标屏失败：${String(e)}`);
+    } finally {
+      setDisplayBusy(false);
+    }
+  }, [displayBusy]);
+
+  /** 窗口归位：一键把岛 / Dock / 开始菜单按目标屏重摆。 */
+  const rehome = useCallback(async () => {
+    if (displayBusy) return;
+    setDisplayBusy(true);
+    setError(null);
+    try {
+      await windowRehome();
+    } catch (e) {
+      setError(`窗口归位失败：${String(e)}`);
+    } finally {
+      setDisplayBusy(false);
+    }
+  }, [displayBusy]);
 
   // 切换后 2s 用实况校验（卡 §2.3）：守卫是否真的执行了意图。
   useEffect(() => {
@@ -151,6 +188,40 @@ export default function App() {
           </div>
         ))}
       </main>
+
+      {/* OC-20261206-001 K1：目标屏 + 窗口归位。记忆屏用设备名标识，断电重接后 Windows
+          改判主屏也能回到用户认定的那块；记忆屏不在时后端自动退回 Windows 主屏。 */}
+      <section className="rows display-rows" aria-label="显示器">
+        <div className="row">
+          <div className="meta">
+            <div className="title">目标屏</div>
+            <div className="sub">岛 / 开始菜单固定在这块屏；Dock 仍跟随任务栏所在屏</div>
+          </div>
+          <select
+            className="select"
+            aria-label="目标屏"
+            disabled={!display || displayBusy}
+            value={display?.target ?? ""}
+            onChange={(e) => pickTarget(e.target.value)}
+          >
+            <option value="">跟随 Windows 主屏</option>
+            {(display?.monitors ?? []).map((m, i) => (
+              <option key={m.name ?? `m${i}`} value={m.name ?? ""}>
+                {`显示器 ${i + 1} · ${m.name ?? "未知"} · ${m.width}×${m.height}${m.primary ? "（主屏）" : ""}`}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="row">
+          <div className="meta">
+            <div className="title">窗口归位</div>
+            <div className="sub">显示器断电重接 / 换主屏后，一键把所有窗口摆回目标屏</div>
+          </div>
+          <button type="button" className="btn" disabled={displayBusy} onClick={rehome}>
+            归位
+          </button>
+        </div>
+      </section>
 
       <footer className="foot">
         <div className={`hint ${error || drift ? "err" : ""}`}>

@@ -34,7 +34,8 @@ pub fn ensure_control_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     }
     let w = WebviewWindowBuilder::new(app, "control", WebviewUrl::App("control/index.html".into()))
         .title("GlassSuite 控制中心")
-        .inner_size(460.0, 580.0)
+        // OC-20261206-001 K1：新增「目标屏 / 窗口归位」两行，580 → 720 容纳。
+        .inner_size(460.0, 720.0)
         .resizable(false)
         .decorations(true) // 系统标题栏：拖动/最小化/关闭
         .closable(true)

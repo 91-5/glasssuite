@@ -236,18 +236,144 @@ fn apply_styles_noactivate(raw_hwnd: isize) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// OC-20261206-001 K1：目标屏决策 + 显示拓扑变化重摆
+//
+// 背景（sir 报「主屏断电重接后岛跑到副屏，调不回」）：旧实现目标屏硬编码
+// `window.primary_monitor()`，且窗口重摆只由 ScaleFactorChanged 驱动。两屏同为 100%
+// 缩放时断电重接不产生 DPI 事件 → 窗口留在旧物理坐标，而显示器原点 / 主屏身份已重排。
+//
+// 现在：① 目标屏 = 用户记忆的设备名 → Windows 主屏（纯函数，可单测）；② 拓扑签名轮询
+// 监听显示器集合 / 主屏位变化，变化即按目标屏重摆全部窗口；③ 控制页「窗口归位」一键重摆。
+// ---------------------------------------------------------------------------
+
+/// 一台显示器的纯数据快照（从 tauri `Monitor` 转换）。
+///
+/// 存在的意义：让「目标屏选择 / 拓扑比较」成为不碰窗口、不碰系统的纯函数——可单测，
+/// 且输入里**根本没有**「窗口此刻落在哪块屏」这一项，从结构上杜绝
+/// OC-20261116-001 那条 `current_monitor()` 退路。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenInfo {
+    /// 设备名（Windows 为 `\\.\DISPLAY1` 形态，同一显示输出口下稳定）；取不到为 None。
+    pub name: Option<String>,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub primary: bool,
+}
+
+/// 拓扑签名的一个条目：(设备名, [x, y, w, h], 是否主屏)。
+type ScreenSig = (Option<String>, [i32; 4], bool);
+
+/// 纯函数：目标屏决策（OC-20261206-001 K1）。
+///
+/// 顺序：① 用户记忆的设备名（当前拓扑里找得到）→ ② Windows 主屏 → ③ 枚举到的第一块。
+/// `preferred` 为 None / 空串 / 找不到时**只**认主屏——默认行为与历史一致（跟随主屏）；
+/// 记忆屏不在（真拔了）才退回主屏。返回下标，便于调用方配对该屏自己的 scale。
+pub fn select_target_index(preferred: Option<&str>, screens: &[ScreenInfo]) -> Option<usize> {
+    if let Some(want) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(i) = screens.iter().position(|s| s.name.as_deref() == Some(want)) {
+            return Some(i);
+        }
+    }
+    screens
+        .iter()
+        .position(|s| s.primary)
+        .or_else(|| (!screens.is_empty()).then_some(0))
+}
+
+/// 纯函数：拓扑签名——显示器集合、各自 bounds、主屏身份三者任一变化都算拓扑变化。
+pub fn topology_signature(screens: &[ScreenInfo]) -> Vec<ScreenSig> {
+    let mut sig: Vec<ScreenSig> = screens
+        .iter()
+        .map(|s| (s.name.clone(), [s.x, s.y, s.w, s.h], s.primary))
+        .collect();
+    // 枚举顺序不保证稳定，按设备名排序后再比较，避免把「顺序变化」误判成拓扑变化。
+    sig.sort_by(|a, b| a.0.cmp(&b.0));
+    sig
+}
+
+/// 纯函数：两份拓扑签名是否不同。
+pub fn topology_changed(prev: &[ScreenSig], now: &[ScreenSig]) -> bool {
+    prev != now
+}
+
+/// 枚举当前所有显示器（逻辑坐标换算所需的 scale 一并带出）。
+fn list_screens(window: &WebviewWindow) -> Result<Vec<(ScreenInfo, f64)>, String> {
+    let conv = |m: &tauri::Monitor| {
+        let pos = m.position();
+        let size = m.size();
+        (
+            ScreenInfo {
+                name: m.name().cloned(),
+                x: pos.x,
+                y: pos.y,
+                w: size.width as i32,
+                h: size.height as i32,
+                primary: false,
+            },
+            m.scale_factor(),
+        )
+    };
+    let monitors = window.available_monitors().map_err(|e| e.to_string())?;
+    let mut out: Vec<(ScreenInfo, f64)> = monitors.iter().map(conv).collect();
+    // available_monitors 不标主屏；用 primary_monitor 的位置比对打标。
+    if let Ok(Some(p)) = window.primary_monitor() {
+        let (pp, ps) = (p.position(), p.size());
+        for (s, _) in out.iter_mut() {
+            s.primary = s.x == pp.x && s.y == pp.y && s.w == ps.width as i32;
+        }
+    }
+    if out.is_empty() {
+        // 枚举为空的兜底：至少把主屏算进去，目标屏决策不会因「无屏」失败。
+        if let Ok(Some(p)) = window.primary_monitor() {
+            let (mut s, scale) = conv(&p);
+            s.primary = true;
+            out.push((s, scale));
+        }
+    }
+    Ok(out)
+}
+
+/// 目标屏 = 选中的显示器 + 它**自己的** scale（逻辑→物理换算只用这个值，不用窗口上下文的）。
+struct TargetScreen {
+    info: ScreenInfo,
+    scale: f64,
+}
+
+/// 解析当前目标屏：读 settings.display.target_monitor → 枚举 → 纯函数选择。
+fn target_screen(window: &WebviewWindow) -> Result<TargetScreen, String> {
+    let preferred = window
+        .try_state::<std::sync::Mutex<crate::settings::Settings>>()
+        .and_then(|s| s.lock().ok().map(|g| g.display.target_monitor.clone()))
+        .flatten();
+    let screens = list_screens(window)?;
+    let idx = select_target_index(
+        preferred.as_deref(),
+        &screens.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>(),
+    )
+    .ok_or_else(|| "找不到任何显示器".to_string())?;
+    let (info, scale) = screens
+        .into_iter()
+        .nth(idx)
+        .ok_or_else(|| "找不到任何显示器".to_string())?;
+    Ok(TargetScreen { info, scale })
+}
+
 /// 算出「新尺寸下窗口该在哪」——**中心锚定**，不是保持旧左上角。
 ///
 /// 这是 v0.8.1 防跳修复 #4 的几何基础：窗口宽度随图标增减变化时，若让 `set_size`
 /// 以旧左上角为锚，内容会整体平移半个增量，前端 FLIP 会把这一帧当成图标位移，
 /// 于是整排图标一起跳动。正确做法是先用新宽度算出居中位置并同步 `set_position`。
+///
 fn compute_geometry(
     window: &WebviewWindow,
     anchor: Anchor,
     w_logical: f64,
     h_logical: f64,
 ) -> Result<(PhysicalPosition<i32>, PhysicalSize<u32>), String> {
-    // 目标显示器：**固定主屏**。
+    // 目标显示器：**用户记忆的屏，否则主屏**（OC-20261206-001 K1，见 target_screen）。
     //
     // 2026-11-16 修复（dock 整体不可见）：旧实现用 `window.current_monitor()`。
     // 新建窗口的初始位置由 Windows 决定（跟随鼠标所在屏），于是光标停在
@@ -257,25 +383,28 @@ fn compute_geometry(
     // 窗口被摆到 (360,1478)——两块显示器之间的无人区，没有任何显示表面，
     // 于是 dock 完全不渲染（PrintWindow 仍能截到内容，因为 DComp 表面是好的）。
     //
-    // 现在：目标屏 = 主屏，且尺寸换算用**目标屏自己的 scale_factor()**，
+    // 现在：目标屏由纯函数决定，且尺寸换算用**目标屏自己的 scale**，
     // 不用窗口当前上下文的（那是上一块屏遗留的 DPI）。
-    let monitor = window
-        .primary_monitor()
-        .map_err(|e| e.to_string())?
-        .or_else(|| window.current_monitor().ok().flatten())
-        .ok_or_else(|| "找不到主显示器".to_string())?;
+    let target = target_screen(window)?;
+    Ok(geometry_on(&target, anchor, w_logical, h_logical))
+}
 
-    let scale = monitor.scale_factor();
+/// 给定目标屏的几何计算（与窗口对象无关；任务栏贴靠仍走 winplat 实况）。
+fn geometry_on(
+    target: &TargetScreen,
+    anchor: Anchor,
+    w_logical: f64,
+    h_logical: f64,
+) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
+    let scale = target.scale;
     let pw = (w_logical * scale).round().max(1.0) as i32;
     let ph = (h_logical * scale).round().max(1.0) as i32;
 
-    let pos = monitor.position();
-    let size = monitor.size();
     let screen = Rect::new(
-        pos.x,
-        pos.y,
-        pos.x + size.width as i32,
-        pos.y + size.height as i32,
+        target.info.x,
+        target.info.y,
+        target.info.x + target.info.w,
+        target.info.y + target.info.h,
     );
 
     let (x, y) = match anchor {
@@ -294,10 +423,10 @@ fn compute_geometry(
             screen.top + (ISLAND_MARGIN as f64 * scale).round() as i32,
         ),
     };
-    Ok((
+    (
         PhysicalPosition::new(x, y),
         PhysicalSize::new(pw as u32, ph as u32),
-    ))
+    )
 }
 
 /// ScaleFactorChanged 时各窗口应采取的动作（OC-20261124-001）。
@@ -335,17 +464,161 @@ pub fn scale_changed_action(label: &str) -> ScaleChangedAction {
 /// 因此只移动位置、不改变大小。
 fn reposition_only(window: &WebviewWindow, anchor: Anchor) -> Result<(), String> {
     let current = window.outer_size().map_err(|e| e.to_string())?;
-    let monitor = window
-        .primary_monitor()
-        .map_err(|e| e.to_string())?
-        .or_else(|| window.current_monitor().ok().flatten())
-        .ok_or_else(|| "找不到主显示器".to_string())?;
-    let scale = monitor.scale_factor();
-    // 当前尺寸是物理像素 → 换算回逻辑像素交给 compute_geometry 定位（它会再乘一次 scale）。
-    let w_logical = current.width as f64 / scale;
-    let h_logical = current.height as f64 / scale;
-    let (position, _size) = compute_geometry(window, anchor, w_logical, h_logical)?;
+    let target = target_screen(window)?;
+    // 当前尺寸是物理像素 → 用**目标屏**的 scale 换算回逻辑像素交给几何计算（它会再乘一次 scale）。
+    let w_logical = current.width as f64 / target.scale;
+    let h_logical = current.height as f64 / target.scale;
+    let (position, _size) = geometry_on(&target, anchor, w_logical, h_logical);
     window.set_position(position).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// OC-20261206-001 K1：拓扑变化重摆 / 窗口归位
+// ---------------------------------------------------------------------------
+
+/// 拓扑轮询间隔。`EnumDisplayMonitors` 是廉价查询；2s 内能把断电重接后的错位收回来。
+const TOPOLOGY_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// 纯函数：拓扑变化 / 手动归位时某窗口该采取的动作。
+///
+/// 与 ScaleFactorChanged 共用同一张决策表：dock 仍只 `RepositionOnly`（宽度真相源在前端
+/// `fit_dock`，绝不能用 STARTUP_DOCK 覆盖——OC-20261124-001）；startmenu 清锚点缓存。
+pub fn rehome_action(label: &str) -> ScaleChangedAction {
+    scale_changed_action(label)
+}
+
+/// 把 island / dock / startmenu 按目标屏重摆（位置全部重算，尺寸按决策表处理）。
+///
+/// 三个入口共用：拓扑变化轮询、控制页「窗口归位」、目标屏变更。
+pub fn rehome_all(app: &AppHandle) -> Result<(), String> {
+    let expanded = app
+        .try_state::<Arc<SharedState>>()
+        .map(|s| s.island_expanded.load(Ordering::Relaxed))
+        .unwrap_or(false);
+    let mut first_err: Option<String> = None;
+    for label in ["island", "dock", "startmenu"] {
+        let Some(win) = app.get_webview_window(label) else {
+            continue;
+        };
+        let r = match rehome_action(label) {
+            // startmenu：清锚点缓存；正开着就按新几何立刻重摆。
+            ScaleChangedAction::InvalidateMenuAnchor => {
+                crate::dock::menu::invalidate_anchor_cache();
+                crate::dock::menu::reposition_if_visible(app)
+            }
+            ScaleChangedAction::RepositionOnly => {
+                reposition_only(&win, Anchor::Dock).map(|_| notify_refit(&win))
+            }
+            // island 固定尺寸窗：展开态按面板尺寸，否则按启动尺寸，位置与尺寸都重算。
+            ScaleChangedAction::PlaceWithStartupSize => {
+                let (w, h) = if expanded {
+                    (crate::window::panel::PANEL_W, crate::window::panel::PANEL_H)
+                } else {
+                    STARTUP_ISLAND
+                };
+                place(&win, Anchor::Island, w, h)
+            }
+        };
+        if let Err(e) = r {
+            winplat::log::log(&format!("rehome {label}: {e}"));
+            first_err.get_or_insert(e);
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// 显示拓扑监视线程：每 TOPOLOGY_POLL 比对一次拓扑签名，变化即重摆全部窗口。
+///
+/// 选轮询而不是子类化 HWND 收 WM_DISPLAYCHANGE：不引入 unsafe 窗口过程，且断电→重接是
+/// **两次**变化（先少一块、再回来），轮询天然两次都接住；系统返回稳定态后下一拍即归位。
+pub fn spawn_display_watch(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::Builder::new()
+        .name("glasssuite-display-watch".into())
+        .spawn(move || {
+            let mut last: Option<Vec<ScreenSig>> = None;
+            loop {
+                std::thread::sleep(TOPOLOGY_POLL);
+                let Some(win) = app.get_webview_window("island") else {
+                    continue;
+                };
+                let Ok(screens) = list_screens(&win) else {
+                    continue;
+                };
+                let sig =
+                    topology_signature(&screens.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>());
+                let changed = last.as_ref().is_some_and(|p| topology_changed(p, &sig));
+                last = Some(sig);
+                if !changed {
+                    continue;
+                }
+                winplat::log::log("display: 拓扑变化，按目标屏重摆全部窗口");
+                let a = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if let Err(e) = rehome_all(&a) {
+                        winplat::log::log(&format!("display: 重摆失败: {e}"));
+                    }
+                });
+            }
+        })
+        .ok();
+}
+
+/// 控制页「窗口归位」：一键把所有窗口按目标屏重摆（解决「调不回来」）。
+#[tauri::command]
+pub fn window_rehome(app: AppHandle) -> Result<(), String> {
+    winplat::log::log("rehome: 用户触发窗口归位");
+    rehome_all(&app)
+}
+
+/// 一台显示器的控制页展示信息（camelCase，与前端 `DisplayMonitor` 对应）。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayMonitorInfo {
+    pub name: Option<String>,
+    pub primary: bool,
+    pub width: i32,
+    pub height: i32,
+    /// 是否为当前记忆的目标屏。
+    pub target: bool,
+}
+
+/// 控制页目标屏状态：显示器列表 + 当前目标（None = 跟随 Windows 主屏）。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayTargetState {
+    pub monitors: Vec<DisplayMonitorInfo>,
+    pub target: Option<String>,
+}
+
+/// 控制页读取显示器列表与当前目标屏（用调用方窗口枚举，不依赖 island 存在）。
+#[tauri::command]
+pub fn display_monitors(
+    window: WebviewWindow,
+    store: tauri::State<'_, std::sync::Mutex<crate::settings::Settings>>,
+) -> Result<DisplayTargetState, String> {
+    let target = store.lock().unwrap().display.target_monitor.clone();
+    let screens = list_screens(&window)?;
+    let idx = select_target_index(
+        target.as_deref(),
+        &screens.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>(),
+    );
+    let monitors = screens
+        .into_iter()
+        .enumerate()
+        .map(|(i, (s, _))| DisplayMonitorInfo {
+            name: s.name.clone(),
+            primary: s.primary,
+            width: s.w,
+            height: s.h,
+            // 「当前生效的目标屏」：记忆屏在则它，否则主屏——与 select_target_index 同口径。
+            target: idx == Some(i),
+        })
+        .collect();
+    Ok(DisplayTargetState { monitors, target })
 }
 
 /// 通知前端重新测量并上报 dock 尺寸（OC-20261124-001）。
@@ -394,7 +667,7 @@ pub fn place(
 // 应重新按 `compute_geometry` 的口径实现（目标屏固定 + 用目标屏自己的 scale），
 // 而不是复活这两个用窗口上下文的旧函数。
 
-/// 按需创建辅助窗口（第三个及以后的窗口）。重复调用返回既有窗口，不新建。
+/// 按需创建辅助窗口（第三个及以后的窗口，control 页）。重复调用返回既有窗口，不新建。
 ///
 /// 复用 `dock/index.html` 的 hash 路由，避免为开始菜单 / 游离图标再起一套前端构建。
 /// 窗口一律**先隐藏**创建，由调用方摆好位置再 show。
@@ -516,6 +789,137 @@ mod scale_changed_tests {
         assert_eq!(
             scale_changed_action("some-future-window"),
             ScaleChangedAction::PlaceWithStartupSize
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OC-20261206-001 K1：目标屏决策 / 拓扑变化重摆 单测
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod display_topology_tests {
+    use super::*;
+
+    fn screen(name: &str, x: i32, primary: bool) -> ScreenInfo {
+        ScreenInfo {
+            name: Some(name.to_string()),
+            x,
+            y: 0,
+            w: 1920,
+            h: 1080,
+            primary,
+        }
+    }
+
+    fn two_screens() -> Vec<ScreenInfo> {
+        vec![
+            screen(r"\\.\DISPLAY2", 1920, false),
+            screen(r"\\.\DISPLAY1", 0, true),
+        ]
+    }
+
+    #[test]
+    fn default_follows_windows_primary() {
+        // 默认（未记忆）：目标屏 = Windows 主屏，与历史行为一致。
+        let s = two_screens();
+        assert_eq!(select_target_index(None, &s), Some(1));
+        assert_eq!(select_target_index(Some(""), &s), Some(1), "空串 = 未设置");
+        assert_eq!(select_target_index(Some("   "), &s), Some(1));
+    }
+
+    #[test]
+    fn remembered_screen_wins_over_primary() {
+        // 断电重接后 Windows 改判主屏：仍回到用户记忆的那块屏。
+        let s = two_screens();
+        assert_eq!(select_target_index(Some(r"\\.\DISPLAY2"), &s), Some(0));
+        // 反过来：记忆的是主屏也无妨。
+        assert_eq!(select_target_index(Some(r"\\.\DISPLAY1"), &s), Some(1));
+    }
+
+    #[test]
+    fn missing_remembered_screen_falls_back_to_primary() {
+        // 记忆屏被拔掉：退回 Windows 主屏，绝不随便落到另一块非主屏。
+        let s = two_screens();
+        assert_eq!(select_target_index(Some(r"\\.\DISPLAY9"), &s), Some(1));
+        assert_eq!(
+            select_target_index(None, &[]),
+            None,
+            "无屏时不炸，返回 None"
+        );
+        // 极端：没有任何屏标主屏 → 取第一块而不是失败。
+        let no_primary = vec![ScreenInfo {
+            primary: false,
+            ..screen("A", 0, false)
+        }];
+        assert_eq!(select_target_index(None, &no_primary), Some(0));
+    }
+
+    #[test]
+    fn selection_never_depends_on_window_screen() {
+        // 回归线（OC-20261116-001）：「不得用 current_monitor」——目标屏决策的输入里
+        // 根本没有「窗口此刻在哪块屏」，所以无论窗口落在哪，结果只由 preferred + 拓扑决定。
+        let s = two_screens();
+        assert_eq!(select_target_index(None, &s), select_target_index(None, &s));
+        // 且绝不选非主屏（除非用户显式记忆了它）。
+        let picked = select_target_index(None, &s).map(|i| &s[i]).unwrap();
+        assert!(picked.primary);
+    }
+
+    #[test]
+    fn topology_change_is_detected() {
+        let a = topology_signature(&two_screens());
+        // 顺序打乱不算变化（枚举顺序不保证稳定）。
+        let mut reordered = two_screens();
+        reordered.reverse();
+        assert!(!topology_changed(&a, &topology_signature(&reordered)));
+        // 主屏身份互换（断电重接后 Windows 改判主屏）→ 变化。
+        let mut swapped = two_screens();
+        swapped[0].primary = true;
+        swapped[1].primary = false;
+        assert!(topology_changed(&a, &topology_signature(&swapped)));
+        // bounds 变化（重接后被摆到别的虚拟位置 / 分辨率变化）→ 变化。
+        let mut moved = two_screens();
+        moved[0].x = -1920;
+        assert!(topology_changed(&a, &topology_signature(&moved)));
+        // 少了一块屏 → 变化。
+        let one = vec![screen(r"\\.\DISPLAY1", 0, true)];
+        assert!(topology_changed(&a, &topology_signature(&one)));
+    }
+
+    #[test]
+    fn rehome_never_resizes_dock_with_startup_size() {
+        // 回归线（OC-20261124-001）：拓扑变化 / 归位路径上 dock 仍只重定位。
+        assert_eq!(rehome_action("dock"), ScaleChangedAction::RepositionOnly);
+        assert_ne!(
+            rehome_action("dock"),
+            ScaleChangedAction::PlaceWithStartupSize
+        );
+        assert_eq!(
+            rehome_action("startmenu"),
+            ScaleChangedAction::InvalidateMenuAnchor
+        );
+        assert_eq!(
+            rehome_action("island"),
+            ScaleChangedAction::PlaceWithStartupSize
+        );
+    }
+
+    /// 回归线（OC-20261116-001 / 本卡 K1）：shell.rs 的几何路径不得再出现
+    /// `current_monitor(` 调用——窗口落在哪块屏就继承哪块屏的 DPI，是整窗不可见事故的根因。
+    #[test]
+    fn shell_source_has_no_current_monitor_call() {
+        let src = include_str!("shell.rs");
+        // 拼接针头，避免测试自身的字面量命中自己。
+        let needle = concat!("current_monitor", "(");
+        let offenders: Vec<&str> = src
+            .lines()
+            .filter(|l| l.contains(needle))
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "shell.rs 不得用窗口所在屏做几何（禁用 current monitor 查询）：{offenders:?}"
         );
     }
 }

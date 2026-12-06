@@ -10,8 +10,8 @@ import type { SysMetrics, MetricsHistory } from "../../hooks/useSystemMetrics";
 import type { WeatherData } from "../../hooks/useWeather";
 import type { NetworkStatus } from "../../hooks/useNetwork";
 import { currentLyricText, type LyricsState } from "../../hooks/useLyrics";
-import { NotificationStream } from "../../notification/NotificationStream";
-import type { NotificationItem } from "@glasssuite/ipc-types";
+// 通知流（展开面板内的静态列表）已移除（OC-20261206-001 K3）：系统通知改由
+// App.tsx 的 NotificationIsland 在原岛正下方弹出，5s 后消失。
 
 export type IslandMode = "collapsed" | "hover" | "expanded";
 
@@ -29,7 +29,6 @@ interface PillProps {
   network: NetworkStatus | null;
   networkHistory: number[];
   lyrics: LyricsState | null;
-  notifications: NotificationItem[];
   onExpand: () => void;
   onControl: (action: string) => void;
   onSeek: (ms: number) => void;
@@ -42,7 +41,7 @@ interface PillProps {
  *
  * sir 2026-10-26: 眼睛→时钟，删AI聊天，修溢出，轮换滚动+长度一致。
  */
-export function Pill({ media, positionMs, mode, tint, idle, metrics, history, weather, musicActive, battery, network, networkHistory, lyrics, notifications, onExpand, onControl, onSeek }: PillProps) {
+export function Pill({ media, positionMs, mode, tint, idle, metrics, history, weather, musicActive, battery, network, networkHistory, lyrics, onExpand, onControl, onSeek }: PillProps) {
   const playing = media?.playing ?? false;
 
   /**
@@ -98,7 +97,8 @@ export function Pill({ media, positionMs, mode, tint, idle, metrics, history, we
       {/* 收拢/悬停层
           - 播放态：封面在最左 + 右侧歌词（无歌词时退回歌名）
           - 空闲态：左右轮换信息 + 时钟
-          通知不上主岛：岛下方只显示 AI 归纳（InsightBar），原文归 Windows 横幅 */}
+          通知不上主岛也不进面板：系统通知在原岛下方弹出独立消息通知岛（App.tsx NotificationIsland），
+          AI 归纳走 InsightBar，原文归 Windows 横幅 */}
       <div className={`layer-compact ${idle ? "idle" : ""}`}>
         {media ? (
           <>
@@ -176,9 +176,6 @@ export function Pill({ media, positionMs, mode, tint, idle, metrics, history, we
           />
           <Weather weather={weather} />
         </div>
-        {/* 通知流（OC-20261113-001 P2）：应用主动上报 + 系统三源的摘要，
-            同日同源只展示最新一条；不做 toast 强推。 */}
-        <NotificationStream items={notifications} />
       </div>
     </div>
   );
