@@ -574,6 +574,17 @@ pub fn window_rehome(app: AppHandle) -> Result<(), String> {
     rehome_all(&app)
 }
 
+/// OC-20261206-002：启动首拍自动归位。
+///
+/// `spawn_display_watch` 只在拓扑签名**变化**时重摆，而启动首拍 `last=None` 不算变化，
+/// 所以 001 的重摆在应用启动 / 部署后重启时不会发生。这里在窗口建好后显式重摆一次，
+/// 按已保存的目标屏（默认跟随主屏 → 与现状一致）。日志带「启动」字样，真机验收从
+/// 日志即可区分启动归位与用户点「归位」。
+pub fn rehome_on_boot(app: &AppHandle) -> Result<(), String> {
+    winplat::log::log("rehome: 启动首拍归位开始");
+    rehome_all(app).map(|()| winplat::log::log("rehome: 首拍归位完成"))
+}
+
 /// 一台显示器的控制页展示信息（camelCase，与前端 `DisplayMonitor` 对应）。
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]

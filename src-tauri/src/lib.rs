@@ -207,6 +207,14 @@ pub fn run() {
             // 必须在窗口都建好之后启动（枚举显示器要借 island 窗口）。
             shell::spawn_display_watch(&handle);
 
+            // OC-20261206-002：启动首拍自动归位。轮询监听的 `last` 初始为 None，首拍不算
+            // 「拓扑变化」，所以 001 的重摆在启动时不会触发；这里显式按已保存的目标屏重摆一次，
+            // 部署后 / 重启后无需手点「归位」。时序：窗口已建好、settings 已在上方加载进
+            // managed state（rehome_all 经 target_screen 读取 display.target_monitor）。
+            if let Err(e) = shell::rehome_on_boot(&handle) {
+                winplat::log::log(&format!("rehome: 启动归位失败: {e}"));
+            }
+
             // OC-20261118-002：窗口创建后应用持久化的四开关（岛/Dock 初始可见态）。
             // 必须在 create_windows 之后，否则 get_webview_window 返回 None。
             control::api::apply_on_boot(&handle, &settings.control);
