@@ -8,11 +8,19 @@ import {
   controlSetIsland,
   controlSetTaskbar,
   displayMonitors,
+  EVENTS,
   settingsSetTargetMonitor,
+  subscribe,
+  updateCheck,
+  updateInstall,
+  updateRelaunch,
+  updateStatus,
   windowRehome,
   type ControlLiveStatus,
   type ControlSettings,
   type DisplayTargetState,
+  type UpdateInfo,
+  type UpdateProgress,
 } from "@glasssuite/ipc-types";
 
 // OC-20261118-002：四开关接真实 IPC（写 settings.json + 生效）。
@@ -79,6 +87,15 @@ export default function App() {
   // OC-20261206-001 K1：目标屏 + 窗口归位。
   const [display, setDisplay] = useState<DisplayTargetState | null>(null);
   const [displayBusy, setDisplayBusy] = useState(false);
+  // OC-20261208-001：检查更新 / 更新 / 重启。
+  // `updateInfo` 非空 = 已发现新版本（手动检查或后台自动检查的 update-available 事件），
+  // 按钮从「检查更新」切成「更新」；安装必须用户点它确认，后台线程绝不自动安装。
+  const [currentVersion, setCurrentVersion] = useState<string | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateBusy, setUpdateBusy] = useState<"check" | "install" | null>(null);
+  const [progress, setProgress] = useState<UpdateProgress | null>(null);
+  const [installed, setInstalled] = useState(false);
+  const [updateMsg, setUpdateMsg] = useState<string | null>(null);
 
   // 首次加载：读真实状态 + 实况 + 热键注册状态 + 显示器/目标屏。
   useEffect(() => {
@@ -88,6 +105,77 @@ export default function App() {
     controlLiveStatus().then(setLive).catch(() => {});
     controlHotkeyStatus().then(setHotkeyOk).catch(() => {});
     displayMonitors().then(setDisplay).catch(() => {});
+  }, []);
+
+  // OC-20261208-001：打开控制页时补齐更新状态（后台自动检查在控制页没开时也会跑，
+  // 命中结果靠 update_status 取回）；订阅 update-available / update-progress 事件。
+  useEffect(() => {
+    updateStatus()
+      .then((s) => {
+        setCurrentVersion(s.currentVersion);
+        setUpdateInfo(s.pending);
+        if (s.installing) setUpdateBusy("install");
+      })
+      .catch(() => {});
+    const offAvailable = subscribe<UpdateInfo>(EVENTS.updateAvailable, (info) => {
+      setCurrentVersion(info.currentVersion);
+      setUpdateInfo(info);
+    });
+    const offProgress = subscribe<UpdateProgress>(EVENTS.updateProgress, setProgress);
+    return () => {
+      offAvailable();
+      offProgress();
+    };
+  }, []);
+
+  /** 检查更新：无新版本 → footer「已是最新」；有 → 按钮变「更新」；失败 → 可读错误。 */
+  const checkUpdate = useCallback(async () => {
+    if (updateBusy) return;
+    setUpdateBusy("check");
+    setError(null);
+    setUpdateMsg(null);
+    setInstalled(false);
+    try {
+      const info = await updateCheck();
+      setUpdateInfo(info);
+      if (info) {
+        setCurrentVersion(info.currentVersion);
+      }
+      setUpdateMsg(info ? `发现新版本 v${info.version}，点击「更新」安装` : "已是最新版本");
+    } catch (e) {
+      setError(`检查更新失败：${String(e)}`);
+    } finally {
+      setUpdateBusy(null);
+    }
+  }, [updateBusy]);
+
+  /** 用户确认后下载并安装（进度经 update-progress 事件回显）。 */
+  const installUpdate = useCallback(async () => {
+    if (updateBusy) return;
+    setUpdateBusy("install");
+    setError(null);
+    setUpdateMsg(null);
+    setProgress(null);
+    try {
+      await updateInstall();
+      // Windows：插件启动安装器后直接 exit(0)，通常走不到这里；走到这里说明安装器已
+      // 启动但进程仍在（安装器装完会自动重启；没重启就给「立即重启」）。
+      setInstalled(true);
+      setUpdateMsg("已安装，重启后生效");
+    } catch (e) {
+      setError(`更新失败：${String(e)}`);
+    } finally {
+      setUpdateBusy(null);
+    }
+  }, [updateBusy]);
+
+  /** 立即重启（成功时进程退出，Promise 不会 resolve）。 */
+  const relaunch = useCallback(async () => {
+    try {
+      await updateRelaunch();
+    } catch (e) {
+      setError(`重启失败：${String(e)}`);
+    }
   }, []);
 
   /** 目标屏：空串 = 跟随 Windows 主屏（默认）。后端写盘并立即重摆。 */
@@ -156,6 +244,16 @@ export default function App() {
   const drift = state ? driftMessage(state, live) : null;
   const hotkeyWarn = hotkeyOk === false;
 
+  // OC-20261208-001：更新行文案。有新版本 → 标题带版本号；否则显示当前版本。
+  const updateTitle = updateInfo ? `软件更新 · 发现新版本 v${updateInfo.version}` : "软件更新";
+  const updateSub = updateInfo
+    ? `当前 v${currentVersion ?? updateInfo.currentVersion} → 可更新到 v${updateInfo.version}`
+    : currentVersion
+      ? `当前版本 v${currentVersion}。启动后自动检查新版本（只检查，安装需手动确认）`
+      : "检查是否有新版本";
+  const updatePct =
+    progress && progress.total ? Math.min(100, Math.round((progress.downloaded / progress.total) * 100)) : null;
+
   return (
     <div className="app">
       <header className="head">
@@ -223,9 +321,65 @@ export default function App() {
         </div>
       </section>
 
+      {/* OC-20261208-001：检查更新 / 更新 / 立即重启。安装必须用户点按钮确认。 */}
+      <section className="rows update-rows" aria-label="软件更新">
+        <div className="row">
+          <div className="meta">
+            <div className="title">{updateTitle}</div>
+            <div className="sub" title={updateInfo?.notes ?? undefined}>{updateSub}</div>
+          </div>
+          {installed ? (
+            <button type="button" className="btn" aria-label="立即重启" onClick={relaunch}>
+              立即重启
+            </button>
+          ) : updateInfo ? (
+            <button
+              type="button"
+              className="btn"
+              aria-label="更新"
+              disabled={updateBusy !== null}
+              onClick={installUpdate}
+            >
+              {updateBusy === "install" ? "更新中…" : "更新"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn"
+              aria-label="检查更新"
+              disabled={updateBusy !== null}
+              onClick={checkUpdate}
+            >
+              {updateBusy === "check" ? "检查中…" : "检查更新"}
+            </button>
+          )}
+        </div>
+        {updateBusy === "install" && (
+          <div className="progress-row">
+            <div
+              className="progress"
+              role="progressbar"
+              aria-label="更新下载进度"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={updatePct ?? undefined}
+            >
+              <div className="bar" style={{ width: updatePct === null ? "100%" : `${updatePct}%` }} />
+            </div>
+            <span className="progress-text">
+              {progress?.finished
+                ? "下载完成，正在启动安装器…"
+                : updatePct === null
+                  ? `${(progress ? progress.downloaded / 1048576 : 0).toFixed(1)} MB`
+                  : `${updatePct}%`}
+            </span>
+          </div>
+        )}
+      </section>
+
       <footer className="foot">
         <div className={`hint ${error || drift ? "err" : ""}`}>
-          {error ?? (state ? "点击开关即时生效" : "正在读取状态…")}
+          {error ?? updateMsg ?? (state ? "点击开关即时生效" : "正在读取状态…")}
         </div>
       </footer>
     </div>

@@ -1,0 +1,488 @@
+//! 应用内更新（OC-20261208-001）：检查更新 / 下载安装 / 重启 + 后台自动定期检查。
+//!
+//! **方案 A（卡 D5）**：前端只调本模块的自定义命令（`update_check` / `update_install` /
+//! `update_relaunch` / `update_status`），`tauri-plugin-updater` 的全部调用收口在 Rust——
+//! `capabilities/default.json` 不需要给任何窗口开 `updater:*` 权限，控制页 webview 接触
+//! 不到下载 / 安装原语，也不依赖 `@tauri-apps/plugin-updater` npm 包。
+//!
+//! **自动检查（卡 D2）必须住在 Rust**：控制页窗口是按需创建的（热键 / 单实例唤起），
+//! 放前端就等于「控制页不开永远不检查」。后台线程：启动后 30s 首检，之后每 6h 一次；
+//! 命中新版本只记日志 + 发 `update-available` 事件，**绝不自动下载/安装**——安装必须
+//! 用户在控制页点按钮确认。
+//!
+//! 隐私姿态（sir 2026-12-08 授权）：检查请求只发往 `tauri.conf.json` 配的单一 endpoint
+//! （GitHub releases latest.json），不携带 settings / API key / 用户数据。签名校验
+//! （`requireSignedVersion=true` + pubkey）由插件在安装前强制执行，私钥只在 CI secrets。
+//!
+//! Windows 安装流（读本地 crate 2.14.1 源码核验）：`download_and_install` 校验签名 →
+//! 落临时文件 → `on_before_exit` 钩子（本模块用它还原原生桌面，见下）→ ShellExecuteW
+//! 启动 NSIS 安装器（默认装完自动重启 app）→ `std::process::exit(0)`。因此
+//! `update_install` 命令在 Windows 上通常**不会返回**：安装器起来进程就退出了。
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_updater::{Update, Updater, UpdaterExt};
+
+use crate::control;
+
+/// 启动后首次自动检查的延迟（卡 D2：避开启动资源争抢）。
+pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(30);
+/// 自动检查间隔（卡 D2：每 6h 一次）。
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+/// 检查请求超时：后台线程不能被一个挂死的连接钉住。
+const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+/// 进度事件最小间隔：下载回调按 chunk 触发，不节流会每秒发上百条 IPC。
+const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(120);
+
+/// 命令名（与 `packages/ipc-types/src/index.ts` 的 COMMANDS 逐字一致）。
+pub const CMD_UPDATE_CHECK: &str = "update_check";
+pub const CMD_UPDATE_INSTALL: &str = "update_install";
+pub const CMD_UPDATE_RELAUNCH: &str = "update_relaunch";
+pub const CMD_UPDATE_STATUS: &str = "update_status";
+/// 事件名（同上，EVENTS）。
+pub const EVT_UPDATE_AVAILABLE: &str = "update-available";
+pub const EVT_UPDATE_PROGRESS: &str = "update-progress";
+
+/// 进程内更新状态：手动检查与后台自动检查共用同一份。
+#[derive(Default)]
+pub struct UpdateState {
+    /// 最近一次检查命中的新版本（`update_install` 的取件处）。检查失败（如离线）时
+    /// 保留旧值——用户仍可安装先前发现过的版本。
+    pending: Option<Update>,
+    /// 上次检查结果（卡 D2 可选项：供控制页展示「上次检查/下次检查」）。
+    last_check: Option<LastCheck>,
+    /// 下次自动检查时间（Unix 毫秒）。
+    next_check_at_unix_ms: Option<u64>,
+    /// 安装进行中（后端真相，前端按钮禁用只是兜底）。
+    installing: bool,
+}
+
+/// 谁触发的那次检查。
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CheckSource {
+    Auto,
+    Manual,
+}
+
+/// 上次检查的三态结果。
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CheckOutcome {
+    UpToDate,
+    Available,
+    Error,
+}
+
+/// 一次检查的记录（进 `update_status` 下发给控制页）。
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LastCheck {
+    pub at_unix_ms: u64,
+    pub outcome: CheckOutcome,
+    pub source: CheckSource,
+    /// 命中新版本时的版本号。
+    pub version: Option<String>,
+    /// 失败时的错误摘要（只含 endpoint / 网络/签名错误文本，无用户数据）。
+    pub error: Option<String>,
+}
+
+/// 发现的新版本信息（`update_check` 返回值 + `update-available` 事件 payload）。
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub version: String,
+    pub current_version: String,
+    /// 发布时间（来自 release manifest 的字符串形式）。
+    pub date: Option<String>,
+    /// 更新说明（manifest 的 `notes` / body）。
+    pub notes: Option<String>,
+}
+
+/// `update_status` 返回的完整状态（控制页打开时补齐用）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateStatus {
+    pub current_version: String,
+    pub pending: Option<UpdateInfo>,
+    pub last_check: Option<LastCheck>,
+    pub next_check_at_unix_ms: Option<u64>,
+    pub installing: bool,
+}
+
+/// 下载 / 安装进度事件 payload（`update-progress`）。
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProgress {
+    pub downloaded: u64,
+    /// 总字节数；服务器未给 Content-Length 时为 null（前端显示已下载 MB）。
+    pub total: Option<u64>,
+    /// true = 下载完成、安装器即将启动（Windows 上进程随后退出，这是最后一帧）。
+    pub finished: bool,
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 锁住共享更新状态。必须经 `State::inner()` 拿到原生 `&'r Mutex`——直接对 `State`
+/// 临时值调 `lock()` 时 guard 借的是临时值，语句结束即被丢（E0716）。
+fn lock_state(app: &AppHandle) -> MutexGuard<'_, UpdateState> {
+    app.state::<Mutex<UpdateState>>().inner().lock().unwrap()
+}
+
+/// 把插件返回的 `Update` 压成契约里的小结构（不外发下载 URL / 签名）。
+fn to_info(u: &Update) -> UpdateInfo {
+    UpdateInfo {
+        version: u.version.clone(),
+        current_version: u.current_version.clone(),
+        date: u.date.map(|d| d.to_string()),
+        notes: u.body.clone(),
+    }
+}
+
+/// 统一构建 Updater：所有检查 / 安装都从这里走（endpoint、pubkey、
+/// `requireSignedVersion` 全部继承 `tauri.conf.json`，本模块零覆盖）。
+///
+/// `on_before_exit`（OC-20261208-001）：插件在 Windows 上启动安装器后会直接
+/// `std::process::exit(0)`，绕过控制页 CloseRequested 的还原逻辑；不挂这个钩子，
+/// 守卫意图要等 10s 心跳超时才 fail-safe。与正常退出同一纪律：退出前还原原生桌面。
+///
+/// `timeout` 只给检查用（None = 不限；下载安装包不能设总超时）。
+fn build_updater(app: &AppHandle, timeout: Option<Duration>) -> Result<Updater, String> {
+    let builder = app.updater_builder().on_before_exit(|| {
+        winplat::log::log("updater: 安装器已启动，退出前还原原生桌面");
+        control::restore_native_desktop();
+    });
+    let builder = match timeout {
+        Some(t) => builder.timeout(t),
+        None => builder,
+    };
+    builder.build().map_err(|e| e.to_string())
+}
+
+/// 网络类错误给个可读前缀（离线 / GitHub 不可达是常态，裸 reqwest 错误对用户是乱码）。
+fn friendly_error(e: &str) -> String {
+    let lower = e.to_lowercase();
+    if lower.contains("error sending request")
+        || lower.contains("timed out")
+        || lower.contains("dns")
+        || lower.contains("connection")
+        || lower.contains("connect")
+    {
+        format!("无法访问更新服务器（离线或 GitHub 不可达）：{e}")
+    } else {
+        e.to_string()
+    }
+}
+
+/// 把一次检查结果落进共享状态并对外发布：
+/// - 命中新版本 → 存 pending + `emit(update-available)`；
+/// - 错误 → 只记录，**不发事件**（卡 D2：后台失败静默，不弹窗不打扰）。
+///   返回命中的 `UpdateInfo`（None = 已是最新或失败）。
+fn record_result(
+    app: &AppHandle,
+    source: CheckSource,
+    result: &Result<Option<Update>, String>,
+) -> Option<UpdateInfo> {
+    let mut guard = lock_state(app);
+    let (outcome, info, version, error) = match result {
+        Ok(Some(u)) => {
+            let info = to_info(u);
+            guard.pending = Some(u.clone());
+            (
+                CheckOutcome::Available,
+                Some(info),
+                Some(u.version.clone()),
+                None,
+            )
+        }
+        Ok(None) => {
+            guard.pending = None;
+            (CheckOutcome::UpToDate, None, None, None)
+        }
+        Err(e) => (CheckOutcome::Error, None, None, Some(e.clone())),
+    };
+    guard.last_check = Some(LastCheck {
+        at_unix_ms: now_unix_ms(),
+        outcome,
+        source,
+        version,
+        error,
+    });
+    drop(guard);
+
+    // 手动 / 自动检查命中都广播：控制页开着就显示「发现新版本 vX → 更新」，
+    // 没开也无所谓（下次打开时 update_status 会补齐 pending）。
+    if let Some(ref i) = info {
+        let _ = app.emit(EVT_UPDATE_AVAILABLE, i.clone());
+    }
+    info
+}
+
+/// 记录「下次自动检查」时间（首检前 = now + 30s；之后 = now + 6h）。
+fn set_next_check(app: &AppHandle, delay: Duration) {
+    lock_state(app).next_check_at_unix_ms = Some(now_unix_ms() + delay.as_millis() as u64);
+}
+
+/// 手动检查（控制页「检查更新」按钮）。返回 `null` = 已是最新。
+/// 命中则存进 pending 并发 `update-available`；失败把可读错误抛给前端。
+#[tauri::command]
+pub async fn update_check(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
+    if lock_state(&app).installing {
+        return Err("更新正在安装中".into());
+    }
+    winplat::log::log("updater: 手动检查开始");
+    let result = match build_updater(&app, Some(CHECK_TIMEOUT)) {
+        Ok(updater) => updater.check().await.map_err(|e| e.to_string()),
+        Err(e) => Err(e),
+    };
+    match &result {
+        Ok(Some(u)) => winplat::log::log(&format!(
+            "updater: 手动检查：发现新版本 {}（当前 {}）",
+            u.version, u.current_version
+        )),
+        Ok(None) => winplat::log::log("updater: 手动检查：已是最新"),
+        Err(e) => winplat::log::log(&format!("updater: 手动检查失败: {e}")),
+    }
+    let info = record_result(&app, CheckSource::Manual, &result);
+    result.map(|_| info).map_err(|e| friendly_error(&e))
+}
+
+/// 下载并安装 pending 里的新版本（**必须**用户点按钮触发，后台自动检查绝不调它）。
+///
+/// 进度经 `update-progress` 事件回显（120ms 节流）。Windows 上安装器启动后进程直接
+/// `exit(0)`，本命令通常不会返回；能返回的场景（安装器启动失败 / 平台差异）都走
+/// Err / Ok 正常链路。
+#[tauri::command]
+pub async fn update_install(app: AppHandle) -> Result<(), String> {
+    // 先验 pending 再置 installing：顺序反了会在「没有待安装更新」早退时把标志卡死。
+    let pending = {
+        let mut guard = lock_state(&app);
+        if guard.installing {
+            return Err("更新正在安装中".into());
+        }
+        let pending = guard.pending.clone();
+        if pending.is_some() {
+            guard.installing = true;
+        }
+        pending
+    };
+    let Some(pending) = pending else {
+        return Err("没有待安装的更新，请先检查更新".into());
+    };
+    // 收口：成功清 pending，失败保留（用户可重试）；两条路径都还原 installing。
+    let finish = |ok: bool| {
+        let mut guard = lock_state(&app);
+        guard.installing = false;
+        if ok {
+            guard.pending = None;
+        }
+    };
+
+    let mut update = pending;
+    // 检查阶段设的 15s 超时若带进下载会掐死几 MB 的安装包；下载不设总超时。
+    update.timeout = None;
+    winplat::log::log(&format!(
+        "updater: 开始下载安装 v{}（当前 v{}）",
+        update.version, update.current_version
+    ));
+
+    // 两个回调（每 chunk / 下载完成）都要读累计字节数，用共享累加器而不是各捕获一份拷贝。
+    let acc = Arc::new(Mutex::new((0u64, None::<u64>)));
+    let acc_chunks = Arc::clone(&acc);
+    let acc_finish = Arc::clone(&acc);
+    let app_for_chunks = app.clone();
+    let app_for_finish = app.clone();
+    let mut last_emit: Option<Instant> = None;
+    let result = update
+        .download_and_install(
+            move |chunk, content_length| {
+                let mut acc = acc_chunks.lock().unwrap();
+                acc.0 = acc.0.saturating_add(chunk as u64);
+                acc.1 = content_length;
+                if last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_MIN_INTERVAL) {
+                    last_emit = Some(Instant::now());
+                    let _ = app_for_chunks.emit(
+                        EVT_UPDATE_PROGRESS,
+                        UpdateProgress {
+                            downloaded: acc.0,
+                            total: acc.1,
+                            finished: false,
+                        },
+                    );
+                }
+            },
+            move || {
+                let acc = acc_finish.lock().unwrap();
+                let _ = app_for_finish.emit(
+                    EVT_UPDATE_PROGRESS,
+                    UpdateProgress {
+                        downloaded: acc.0,
+                        total: acc.1,
+                        finished: true,
+                    },
+                );
+            },
+        )
+        .await;
+
+    match &result {
+        Ok(()) => {
+            winplat::log::log("updater: 下载校验安装完成，等待重启生效");
+            finish(true);
+            Ok(())
+        }
+        Err(e) => {
+            let msg = friendly_error(&e.to_string());
+            winplat::log::log(&format!("updater: 下载/安装失败: {e}"));
+            finish(false);
+            Err(msg)
+        }
+    }
+}
+
+/// 安装完成后重启（控制页「立即重启」按钮）。
+///
+/// 不清守卫意图：新实例几秒内起来并重写心跳，清了反而闪一下原生桌面。
+/// Windows 正常路径其实轮不到它——安装器装完默认自动重启 app；留着兜底
+/// 非 Windows 与「装完没重启」的场景。
+#[tauri::command]
+pub fn update_relaunch(app: AppHandle) {
+    winplat::log::log("updater: 用户确认重启加载新版本");
+    app.restart();
+}
+
+/// 状态查询（控制页打开时补齐：待安装版本 / 上次检查 / 下次自动检查时间）。
+#[tauri::command]
+pub fn update_status(app: AppHandle) -> UpdateStatus {
+    let guard = lock_state(&app);
+    UpdateStatus {
+        current_version: app.package_info().version.to_string(),
+        pending: guard.pending.as_ref().map(to_info),
+        last_check: guard.last_check.clone(),
+        next_check_at_unix_ms: guard.next_check_at_unix_ms,
+        installing: guard.installing,
+    }
+}
+
+/// 启动后台自动检查线程（卡 D2）。必须在 `UpdateState` 已 manage、窗口就绪后调用。
+///
+/// 节奏：启动后 30s 首检 → 之后每 6h。失败静默记日志（无弹窗、无重试轰炸）；
+/// 命中新版本只记日志 + `update-available` 事件，不下载不安装。
+pub fn spawn_auto_check(app: AppHandle) {
+    set_next_check(&app, FIRST_CHECK_DELAY);
+    let spawned = std::thread::Builder::new()
+        .name("updater-auto-check".into())
+        .spawn(move || {
+            let mut first = true;
+            loop {
+                let delay = if first {
+                    FIRST_CHECK_DELAY
+                } else {
+                    CHECK_INTERVAL
+                };
+                first = false;
+                std::thread::sleep(delay);
+                set_next_check(&app, CHECK_INTERVAL);
+                winplat::log::log("updater: 自动检查开始（静默）");
+                let result = match build_updater(&app, Some(CHECK_TIMEOUT)) {
+                    Ok(u) => tauri::async_runtime::block_on(u.check()).map_err(|e| e.to_string()),
+                    Err(e) => Err(e),
+                };
+                match &result {
+                    Ok(Some(u)) => winplat::log::log(&format!(
+                        "updater: 自动检查：发现新版本 {}（当前 {}）",
+                        u.version, u.current_version
+                    )),
+                    Ok(None) => winplat::log::log("updater: 自动检查：已是最新"),
+                    Err(e) => {
+                        winplat::log::log(&format!("updater: 自动检查失败（静默，不重试）: {e}"))
+                    }
+                }
+                record_result(&app, CheckSource::Auto, &result);
+            }
+        });
+    if spawned.is_err() {
+        winplat::log::log("updater: 自动检查线程启动失败（不影响主功能）");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// OC-20261121-008 同款教训：前端 interface 读 camelCase，Rust 侧一旦漏
+    /// rename_all 输出 snake_case，控制页全部读到 undefined。锁死键名。
+    #[test]
+    fn update_types_serialize_camel_case_keys() {
+        let info = UpdateInfo {
+            version: "0.1.8".into(),
+            current_version: "0.1.7".into(),
+            date: Some("2026-12-08 12:00:00.0 +08:00".into()),
+            notes: Some("更新按钮".into()),
+        };
+        let v = serde_json::to_value(&info).unwrap();
+        for key in ["version", "currentVersion", "date", "notes"] {
+            assert!(v.as_object().unwrap().contains_key(key), "缺 {key}: {v:?}");
+        }
+        assert!(!v.as_object().unwrap().contains_key("current_version"));
+
+        let progress = UpdateProgress {
+            downloaded: 100,
+            total: Some(200),
+            finished: false,
+        };
+        let v = serde_json::to_value(&progress).unwrap();
+        for key in ["downloaded", "total", "finished"] {
+            assert!(v.as_object().unwrap().contains_key(key), "缺 {key}: {v:?}");
+        }
+
+        let last = LastCheck {
+            at_unix_ms: 1_762_000_000_000,
+            outcome: CheckOutcome::UpToDate,
+            source: CheckSource::Auto,
+            version: None,
+            error: None,
+        };
+        let v = serde_json::to_value(&last).unwrap();
+        assert_eq!(v["outcome"], serde_json::json!("upToDate"));
+        assert_eq!(v["source"], serde_json::json!("auto"));
+        assert!(v.as_object().unwrap().contains_key("atUnixMs"));
+    }
+
+    /// IPC 契约锁：命令 / 事件名必须与 `packages/ipc-types/src/index.ts` 逐字一致
+    /// （COMMANDS / EVENTS 表）。改名必须两侧同一次提交。
+    #[test]
+    fn ipc_names_locked_to_contract() {
+        assert_eq!(CMD_UPDATE_CHECK, "update_check");
+        assert_eq!(CMD_UPDATE_INSTALL, "update_install");
+        assert_eq!(CMD_UPDATE_RELAUNCH, "update_relaunch");
+        assert_eq!(CMD_UPDATE_STATUS, "update_status");
+        assert_eq!(EVT_UPDATE_AVAILABLE, "update-available");
+        assert_eq!(EVT_UPDATE_PROGRESS, "update-progress");
+    }
+
+    /// 卡 D2 的节奏常量：30s 首检 + 6h 间隔（改节奏须同步交付说明与文档）。
+    #[test]
+    fn auto_check_schedule_matches_card() {
+        assert_eq!(FIRST_CHECK_DELAY, Duration::from_secs(30));
+        assert_eq!(CHECK_INTERVAL, Duration::from_secs(6 * 3600));
+    }
+
+    /// 网络类错误给可读前缀；其他错误原样透传（不吞内容）。
+    #[test]
+    fn friendly_error_prefixes_network_failures() {
+        assert!(
+            friendly_error("error sending request for url (…)").starts_with("无法访问更新服务器")
+        );
+        assert!(friendly_error("operation timed out").starts_with("无法访问更新服务器"));
+        assert_eq!(friendly_error("invalid signature"), "invalid signature");
+    }
+}

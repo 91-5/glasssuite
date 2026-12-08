@@ -137,7 +137,7 @@ jobs:
           $sig = [System.IO.File]::ReadAllText($sigPath).Trim()
           $latest = [ordered]@{
             version = $v
-            notes = "2026-11-21 fixes: control-page false-alarm root cause (camelCase), hotkey Ctrl+Alt+H fallback, notification polarity, dock click main-thread, self-preview, preview click."
+            notes = "2026-12-08: in-app update button in the control page (check for updates / install / relaunch) plus a background update check 30s after launch and every 6 hours. Checks only - installing is always user-confirmed."
             pub_date = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
             platforms = [ordered]@{
               "windows-x86_64" = [ordered]@{

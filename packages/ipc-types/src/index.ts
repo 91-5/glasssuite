@@ -99,6 +99,14 @@ export const COMMANDS = {
   settingsSetTargetMonitor: "settings_set_target_monitor",
   /** OC-20261206-001 K2：开始菜单目录手动重扫。 */
   menuRefresh: "menu_refresh",
+  /** OC-20261208-001：手动检查更新；返回 null = 已是最新。 */
+  updateCheck: "update_check",
+  /** OC-20261208-001：下载并安装上一次检查命中的更新（必须用户点按钮确认）。 */
+  updateInstall: "update_install",
+  /** OC-20261208-001：重启应用以加载新版本。 */
+  updateRelaunch: "update_relaunch",
+  /** OC-20261208-001：更新状态（当前版本 / 待安装版本 / 上次检查 / 下次自动检查）。 */
+  updateStatus: "update_status",
 } as const;
 
 /**
@@ -153,6 +161,10 @@ export const EVENTS = {
   dockMenuState: "dock-menu-state",
   /** OC-20261115-003：临时区超过 TRANSIENT_MAX，payload = 被挤出条目数（前端弹 notice）。 */
   dockTransientCapped: "dock-transient-capped",
+  /** OC-20261208-001：发现新版本（后台自动检查或手动检查命中），payload `UpdateInfo`。 */
+  updateAvailable: "update-available",
+  /** OC-20261208-001：下载 / 安装进度，payload `UpdateProgress`（120ms 节流）。 */
+  updateProgress: "update-progress",
 } as const;
 
 /** `fit_dock` / `fit_island` 入参（CSS 逻辑像素）。 */
@@ -709,4 +721,81 @@ export interface MenuSnapshot {
 /** 手动重扫开始菜单目录；false = 已有扫描在进行（跳过）。 */
 export async function menuRefresh(): Promise<boolean> {
   return invoke<boolean>(COMMANDS.menuRefresh);
+}
+
+// ---------------------------------------------------------------------------
+// 应用内更新（OC-20261208-001）
+//
+// 方案 A：前端只调这里的自定义命令，updater 插件的调用全部收口在 Rust
+// `src-tauri/src/updater.rs`，webview 不持有 `updater:*` 权限，也不依赖
+// `@tauri-apps/plugin-updater` npm 包。后台自动检查（启动 30s / 每 6h）在 Rust，
+// 只发现不安装；安装必须用户在控制页点「更新」确认。
+// ---------------------------------------------------------------------------
+
+/** 发现的新版本（`update_check` 返回值 / `update-available` 事件 payload）。 */
+export interface UpdateInfo {
+  version: string;
+  currentVersion: string;
+  /** 发布时间字符串（来自 release manifest）；null = 未提供。 */
+  date: string | null;
+  /** 更新说明（manifest notes）；null = 未提供。 */
+  notes: string | null;
+}
+
+export type UpdateCheckSource = "auto" | "manual";
+export type UpdateCheckOutcome = "upToDate" | "available" | "error";
+
+/** 上一次检查（手动或后台）的记录。 */
+export interface UpdateLastCheck {
+  /** Unix 毫秒。 */
+  atUnixMs: number;
+  outcome: UpdateCheckOutcome;
+  source: UpdateCheckSource;
+  /** 命中时的版本号。 */
+  version: string | null;
+  /** 失败摘要（离线 / 签名 / 服务端错误文本）。 */
+  error: string | null;
+}
+
+/** `update_status`：控制页打开时补齐用。 */
+export interface UpdateStatus {
+  currentVersion: string;
+  /** 已发现、等待用户确认安装的版本。 */
+  pending: UpdateInfo | null;
+  lastCheck: UpdateLastCheck | null;
+  /** Unix 毫秒；null = 后台线程尚未排程。 */
+  nextCheckAtUnixMs: number | null;
+  installing: boolean;
+}
+
+/** `update-progress` 事件 payload。 */
+export interface UpdateProgress {
+  downloaded: number;
+  /** 总字节数；null = 服务器未给 Content-Length。 */
+  total: number | null;
+  /** true = 下载完成、安装器即将启动（Windows 上进程随后退出，这是最后一帧）。 */
+  finished: boolean;
+}
+
+/** 手动检查更新；null = 已是最新。失败抛可读错误（含离线提示）。 */
+export async function updateCheck(): Promise<UpdateInfo | null> {
+  return invoke<UpdateInfo | null>(COMMANDS.updateCheck);
+}
+
+/**
+ * 下载并安装已发现的更新。Windows 上安装器启动后进程直接退出，本 Promise 通常不会
+ * resolve；reject 只在下载 / 校验 / 启动安装器失败时发生。
+ */
+export async function updateInstall(): Promise<void> {
+  await invoke(COMMANDS.updateInstall);
+}
+
+/** 重启应用加载新版本（安装器未自动重启时的兜底）。 */
+export async function updateRelaunch(): Promise<void> {
+  await invoke(COMMANDS.updateRelaunch);
+}
+
+/** 当前更新状态（控制页首次加载时调用）。 */
+export async function updateStatus(): Promise<UpdateStatus> {
+  return invoke<UpdateStatus>(COMMANDS.updateStatus);
 }

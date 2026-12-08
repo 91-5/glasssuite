@@ -6,6 +6,7 @@
 //! - `island`   ：岛的功能域（系统指标 / 天气 / 网络 / 媒体 / 通知 / 歌词 / AI）；
 //! - `dock`     ：glassdesk v0.8.1 直移植（药丸 / 开始菜单 / 预览 / 游离图标 / 运行集合）；
 //! - `settings` ：用户配置（默认全部关闭需要联网或读取隐私数据的功能）。
+//! - `updater`  ：应用内更新（检查 / 下载安装 / 重启）+ 后台自动定期检查（OC-20261208-001）。
 //!
 //! 启动顺序是硬约束，别调换：
 //! 1. 声明 DPI 感知（必须在任何窗口创建之前，否则窗口按虚拟像素摆放）；
@@ -20,6 +21,7 @@ pub mod island;
 pub mod settings;
 pub mod shell;
 pub mod state;
+pub mod updater;
 pub mod window;
 
 use std::sync::{Arc, Mutex};
@@ -79,8 +81,9 @@ pub fn run() {
         }))
         // OC-20261118-003：全局逃生热键（注册失败也挂空插件，保持 handler 链稳定）。
         .plugin(hotkey_plugin)
-        // updater 只注册能力：`plugins.updater.endpoints` 为空且前端不主动 check()，
-        // 因此默认零外联；签名公钥在 tauri.conf.json，私钥只在 CI secrets 里。
+        // updater 插件：配置（pubkey / endpoint / requireSignedVersion）在 tauri.conf.json，
+        // 私钥只在 CI secrets。OC-20261208-001 起由 Rust 侧 `updater.rs` 调用（手动检查 /
+        // 下载安装 / 后台每 6h 自动检查）；前端不经插件权限直接调用，capability 不开 updater:*。
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Arc::clone(&shared))
         .invoke_handler(tauri::generate_handler![
@@ -145,6 +148,11 @@ pub fn run() {
             dock::api::dock_running_snapshot,
             dock::api::pin_transient,
             dock::api::transient_activate,
+            // 应用内更新（OC-20261208-001，updater.rs；插件调用收口在 Rust）
+            updater::update_check,
+            updater::update_install,
+            updater::update_relaunch,
+            updater::update_status,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -189,6 +197,9 @@ pub fn run() {
             // 放进 Mutex 是因为 settings_update 要整体替换它（前端保存即生效）。
             let settings = settings::load(&data_dir);
             app.manage(Mutex::new(settings.clone()));
+            // OC-20261208-001：更新状态必须先于任何窗口 manage——--control 启动时控制页
+            // 会在 setup 内就建出来，前端首帧就调 update_status；晚 manage 会直接 panic。
+            app.manage(Mutex::new(updater::UpdateState::default()));
 
             // OC-20261118-002：守卫意图初始化 + 心跳。
             // 必须在窗口创建前写意图（守卫读文件即可生效），心跳线程保证活着时持续刷新。
@@ -245,6 +256,11 @@ pub fn run() {
             dock_setup(&handle);
 
             // 功能域线程（各自内部按配置决定是否真的联网/读取）。
+            //
+            // OC-20261208-001：后台自动检查线程（启动后 30s 首检，之后每 6h；只发现不安装）。
+            // 必须在窗口就绪后启动，且不依赖控制页是否打开（控制页按需创建）；
+            // UpdateState 已在上方随 settings 一起 manage。
+            updater::spawn_auto_check(handle.clone());
             let s = app
                 .state::<Mutex<settings::Settings>>()
                 .lock()
