@@ -49,12 +49,22 @@ body,
      detach 一个图标后窗口缩到 800，之后内容长回来也再没长回去）。
      island-pill 早已有 flex: 0 0 auto，dock 这里一直漏了。 */
   flex: 0 0 auto;
-  border-radius: 16px;
-  background: rgba(255, 255, 255, 0.34);
+  border-radius: 18px;
+  /* OC-20261214-001：Dock 保留玻璃，改「透亮气泡感」。
+     真模糊来自窗口层 DWM，CSS 只画一层很薄的白纱 + 上下高光边：
+     顶缘亮、底缘亮、中间透 —— 读起来像一颗气泡，而不是一块灰玻璃板。
+     底色从 0.34 降到 0.10~0.22 区间（渐变平均 ~0.15），把"奶白膜"让给 DWM。 */
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.22) 0%,
+    rgba(255, 255, 255, 0.1) 55%,
+    rgba(255, 255, 255, 0.16) 100%
+  );
   border: 1px solid rgba(255, 255, 255, 0.55);
   box-shadow:
-    0 8px 24px rgba(0, 0, 0, 0.18),
-    inset 0 1px 0 rgba(255, 255, 255, 0.65);
+    0 10px 28px rgba(0, 0, 0, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.2);
 }
 
 .dock-icon {
@@ -480,5 +490,10 @@ body,
   transition: filter 600ms ease;
 }
 .dock.night-dim .dock-icons {
-  background: rgba(255, 255, 255, 0.22);
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.16) 0%,
+    rgba(255, 255, 255, 0.07) 55%,
+    rgba(255, 255, 255, 0.11) 100%
+  );
 }
