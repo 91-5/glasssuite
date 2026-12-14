@@ -311,27 +311,8 @@ body {
   }
 }
 
-/* 免打扰按钮 —— 小球下方 */
-.mute-btn {
-  font-size: 17px;
-  line-height: 1;
-  padding: 3px;
-  min-width: 28px;
-  text-align: center;
-  cursor: pointer;
-  opacity: 0.5;
-  pointer-events: auto;
-  transition: opacity 0.15s ease;
-  user-select: none;
-}
-
-.mute-btn:hover {
-  opacity: 0.8;
-}
-
-.mute-btn.on {
-  opacity: 0.9;
-}
+/* 免打扰按钮 —— OC-20261214-004 已迁入展开面板（.panel-mute-row），
+   收起球下方不再有 🔔/🔇，旧样式随之删除。 */
 
 /* 主岛容器 —— 收起时向左滑动 */
 .island-main {
@@ -989,6 +970,9 @@ body {
   width: 100%;
   text-align: center;
 }
+
+/* 免打扰行（OC-20261214-004）的样式放在 island.css —— 那里才是 GlassSuite 增量样式
+   的归属地（main.tsx 里 glass.css 先加载、island.css 后加载，层叠顺序没问题）。 */
 
 /* ---------- v0.2: Canvas 图表 ---------- */
 .chart-widget {

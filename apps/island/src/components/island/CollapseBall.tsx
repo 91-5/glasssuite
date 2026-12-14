@@ -15,9 +15,12 @@ import { useBallHealth } from "../../hooks/useBallHealth";
  *   hover 热区（.ball-look）接管，CSS 特异性保证 hover 优先
  * - 断网时眼睛变 ××（data-eyes="xx"）；battery 与 offline 并发时红闪优先，
  *   眼睛仍保持 ××（卡面明确要求的组合）
+ *
+ * OC-20261214-004：免打扰（🔔/🔇）开关从这里移走，收进灵动岛展开后的面板里
+ * （Pill.tsx 的 .panel-mute-row）—— 小球区域只留「收起/展开」一件事。
  */
 
-export function CollapseBall({ collapsed, onToggle, muted, onToggleMute }: CollapseBallProps) {
+export function CollapseBall({ collapsed, onToggle }: CollapseBallProps) {
   const { state, online, charging } = useBallHealth();
   const ballRef = useRef<HTMLDivElement | null>(null);
 
@@ -65,14 +68,6 @@ export function CollapseBall({ collapsed, onToggle, muted, onToggleMute }: Colla
         {/* 充电闪电标：常驻 DOM 由 CSS 按 data-charging 显隐，避免插拔电时 DOM 增删 */}
         <span className="ball-bolt" aria-hidden="true" />
       </div>
-      {/* 免打扰按钮 —— 小球下方 */}
-      <div
-        className={`mute-btn ${muted ? "on" : ""}`}
-        onClick={onToggleMute}
-        title={muted ? "免打扰开启" : "免打扰关闭"}
-      >
-        {muted ? "🔇" : "🔔"}
-      </div>
     </div>
   );
 }
@@ -80,6 +75,4 @@ export function CollapseBall({ collapsed, onToggle, muted, onToggleMute }: Colla
 interface CollapseBallProps {
   collapsed: boolean;
   onToggle: () => void;
-  muted: boolean;
-  onToggleMute: () => void;
 }

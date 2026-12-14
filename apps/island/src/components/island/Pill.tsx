@@ -29,6 +29,9 @@ interface PillProps {
   network: NetworkStatus | null;
   networkHistory: number[];
   lyrics: LyricsState | null;
+  /** OC-20261214-004：免打扰开关搬进展开面板（原来在小球下方）。 */
+  muted: boolean;
+  onToggleMute: () => void;
   onExpand: () => void;
   onControl: (action: string) => void;
   onSeek: (ms: number) => void;
@@ -41,7 +44,7 @@ interface PillProps {
  *
  * sir 2026-10-26: 眼睛→时钟，删AI聊天，修溢出，轮换滚动+长度一致。
  */
-export function Pill({ media, positionMs, mode, tint, idle, metrics, history, weather, musicActive, battery, network, networkHistory, lyrics, onExpand, onControl, onSeek }: PillProps) {
+export function Pill({ media, positionMs, mode, tint, idle, metrics, history, weather, musicActive, battery, network, networkHistory, lyrics, muted, onToggleMute, onExpand, onControl, onSeek }: PillProps) {
   const playing = media?.playing ?? false;
 
   /**
@@ -138,6 +141,22 @@ export function Pill({ media, positionMs, mode, tint, idle, metrics, history, we
             <div className="album">{media?.album || ""}</div>
             {lyricText && <div className="exp-lyric">{lyricText}</div>}
           </div>
+        </div>
+        {/* 免打扰（AI 洞察静音）—— OC-20261214-004：从收起球旁搬进展开面板。
+            语义、持久化、门控行为与搬家前完全一致（App.tsx 的 muted / set_muted）。 */}
+        <div className="panel-mute-row">
+          <span className="panel-mute-label">免打扰</span>
+          <button
+            type="button"
+            className={`panel-mute-btn ${muted ? "on" : ""}`}
+            title={muted ? "免打扰已开启（点击恢复 AI 洞察）" : "免打扰已关闭（点击静音 AI 洞察）"}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleMute();
+            }}
+          >
+            {muted ? "🔇 免打扰中" : "🔔 免打扰关"}
+          </button>
         </div>
         <Progress positionMs={positionMs} durationMs={media?.durationMs ?? 0} onSeek={onSeek} />
         <Controls media={media} playing={playing} onControl={onControl} />
