@@ -1,6 +1,8 @@
 /*
- * GlassPill 玻璃质感 —— v0.x 取舍：CSS 半透明 + backdrop-filter（"画出来的玻璃"）。
- * DWM Acrylic 路线由 dwm_poc 验证后于 v1.0 决策。
+ * GlassPill 玻璃质感 —— OC-20261214-001：岛侧改为「高级黑」不透明面。
+ * 旧版是 CSS 半透明 + 背景模糊（"画出来的玻璃"），sir 2026-12-14 定调：
+ * 整个岛不再用玻璃材质，改成不透明、深邃、有质感的黑；层次靠明度不靠透明度。
+ * Dock 的玻璃感保留（见 apps/dock/src/dock.css，真实模糊来自窗口层 DWM）。
  *
  * 字体：霞鹜文楷（LXGW WenKai），OFL 开源授权，手写楷体风格（sir 2026-10-27 选定）。
  *
@@ -26,6 +28,13 @@
 :root {
   color-scheme: dark;
   --tint: 116, 142, 255;
+  /* OC-20261214-001：岛侧「高级黑」色板（全部不透明）。
+     基底 = 岛主体；面板/浮层 = 岛上的次级浮面；次级面 = 浮层内部的分区。
+     原则：深邃不发灰，层次靠明度差，不靠透明度。 */
+  --gs-black-base: #0a0a0c;
+  --gs-black-panel: #101015;
+  --gs-black-sub: #14141a;
+  --gs-black-border: 1px solid rgba(255, 255, 255, 0.08);
 }
 
 * {
@@ -94,10 +103,8 @@ body {
   width: 36px;
   height: 36px;
   border-radius: 50%;
-  background: rgba(24, 24, 31, 0.58);
-  -webkit-backdrop-filter: blur(28px) saturate(180%);
-  backdrop-filter: blur(28px) saturate(180%);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: var(--gs-black-panel);
+  border: var(--gs-black-border);
   box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
   display: flex;
   align-items: center;
@@ -365,10 +372,8 @@ body {
   align-items: center;
   gap: 8px;
   max-width: 460px;
-  background: rgba(24, 24, 31, 0.62);
-  -webkit-backdrop-filter: blur(28px) saturate(180%);
-  backdrop-filter: blur(28px) saturate(180%);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: var(--gs-black-panel);
+  border: var(--gs-black-border);
   border-radius: 14px;
   padding: 8px 16px;
   animation: insight-in 0.24s ease-out;
@@ -439,10 +444,8 @@ body {
   top: 65px;
   transform: translateX(-50%);
   pointer-events: auto;
-  background: rgba(24, 24, 31, 0.58);
-  -webkit-backdrop-filter: blur(28px) saturate(180%);
-  backdrop-filter: blur(28px) saturate(180%);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: var(--gs-black-panel);
+  border: var(--gs-black-border);
   border-radius: 16px;
   padding: 10px 16px;
   min-width: 200px;
@@ -505,10 +508,8 @@ body {
   display: flex;
   align-items: center;
   gap: 10px;
-  background: rgba(24, 24, 31, 0.58);
-  -webkit-backdrop-filter: blur(28px) saturate(180%);
-  backdrop-filter: blur(28px) saturate(180%);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: var(--gs-black-base);
+  border: var(--gs-black-border);
   box-shadow:
     0 8px 32px rgba(0, 0, 0, 0.45),
     inset 0 1px 0 rgba(255, 255, 255, 0.06);
@@ -929,7 +930,7 @@ body {
   margin-top: 8px;
   padding: 8px;
   border-radius: 10px;
-  background: rgba(0, 0, 0, 0.2);
+  background: var(--gs-black-sub);
 }
 .notif-detail-body {
   max-height: 48px;
@@ -975,7 +976,7 @@ body {
 .panel-widgets {
   padding: 8px;
   border-radius: 12px;
-  background: rgba(20, 22, 30, 0.35);
+  background: var(--gs-black-sub);
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 6px;
