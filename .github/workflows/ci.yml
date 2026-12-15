@@ -137,7 +137,7 @@ jobs:
           $sig = [System.IO.File]::ReadAllText($sigPath).Trim()
           $latest = [ordered]@{
             version = $v
-            notes = "2026-12-15: updater fix for compound Windows proxy settings (http=...;https=...) — the update check and download now go through the configured system proxy instead of silently falling back to a direct connection. No other changes."
+            notes = "2026-12-15: updater proxy handling hardening — respects ALL_PROXY environment variables, accepts case-insensitive per-protocol proxy entries, validates proxy address format, and masks proxy credentials in logs."
             pub_date = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
             platforms = [ordered]@{
               "windows-x86_64" = [ordered]@{
