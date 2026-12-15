@@ -26,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_updater::{Update, Updater, UpdaterExt};
+use tauri_plugin_updater::{Update, Updater, UpdaterBuilder, UpdaterExt};
 
 use crate::control;
 
@@ -156,6 +156,91 @@ fn to_info(u: &Update) -> UpdateInfo {
     }
 }
 
+/// OC-20261215-001：Windows 系统代理补探（仅复合格式场景出手）。
+///
+/// 背景：hyper-util 0.1.21（插件 `system-proxy` 默认 feature 的底层）读 WinInet
+/// `ProxyServer` 时整串塞进 proxy URL、不拆分 `http=…;https=…` 复合格式，
+/// `Uri::parse` 必败 → 系统代理被静默丢弃 → updater 直连；本机直连 GitHub
+/// 不稳定时 updater 独死（浏览器 / git 走系统代理不受影响）。
+/// （hyper-util 0.1.22 补了拆分，但把 `https=` 条目建成 TLS-to-proxy，对明文
+/// 本地代理仍死——实测 `curl -x https://127.0.0.1:12334` 握手失败。）
+///
+/// 出手三条件（缺一不干预）：
+/// 1. env 无 `HTTPS_PROXY` / `https_proxy`（env 路径 hyper-util 本来就处理正确）；
+/// 2. registry `ProxyEnable = 1`；
+/// 3. `ProxyServer` 含 `=`（复合格式；纯 `host:port` 格式 hyper-util 处理正确，
+///    不干预，保留其 ProxyOverride 处理）。
+///
+/// 命中后取 `https=`（回退 `http=`）条目的 `host:port`，以**明文 `http://`** 返回——
+/// WinInet 语义里 `https=` 指「为 HTTPS 流量服务的代理」，代理端口普遍只收明文
+/// CONNECT。已知取舍：复合格式场景不模拟 ProxyOverride（该场景现状是代理被整串
+/// 丢弃，无既有行为可回归）；socks-only 不支持（reqwest 未开 socks feature）。
+#[cfg(windows)]
+fn system_proxy_url() -> Option<String> {
+    if std::env::var_os("HTTPS_PROXY").is_some() || std::env::var_os("https_proxy").is_some() {
+        return None;
+    }
+    let settings = windows_registry::CURRENT_USER
+        .open("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
+        .ok()?;
+    if settings.get_u32("ProxyEnable").unwrap_or(0) == 0 {
+        return None;
+    }
+    let server = settings.get_string("ProxyServer").ok()?;
+    parse_compound_proxy(&server)
+}
+
+/// 复合格式 `ProxyServer` 解析（纯函数便于单测）：含 `=` 才视为复合格式，
+/// `https=` 条目优先、`http=` 回退；其余协议（socks/ftp 等）与畸形条目忽略。
+/// 返回 `http://host:port`；None = 不干预（交给 hyper-util 系统检测）。
+fn parse_compound_proxy(server: &str) -> Option<String> {
+    if !server.contains('=') {
+        return None;
+    }
+    let mut http_entry: Option<&str> = None;
+    let mut https_entry: Option<&str> = None;
+    for part in server.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        let Some((scheme, authority)) = part.split_once('=') else {
+            continue; // 裸条目（无 '='）：hyper-util 对纯格式的处理已正确
+        };
+        let authority = authority.trim();
+        if authority.is_empty() {
+            continue;
+        }
+        match scheme.trim() {
+            "https" => https_entry = Some(authority),
+            "http" => http_entry = Some(authority),
+            _ => {}
+        }
+    }
+    let authority = https_entry.or(http_entry)?;
+    Some(format!("http://{authority}"))
+}
+
+/// 把系统代理（若命中复合格式场景）接到 UpdaterBuilder 上；显式代理会整体
+/// 接管 reqwest 的系统检测（first-match），检查与下载共用同一配置。
+#[cfg(windows)]
+fn apply_system_proxy(builder: UpdaterBuilder) -> UpdaterBuilder {
+    match system_proxy_url() {
+        Some(proxy) => match proxy.parse::<tauri::Url>() {
+            Ok(url) => builder.proxy(url),
+            Err(_) => {
+                winplat::log::log(&format!(
+                    "updater: 系统代理 URL 解析失败（保守回退系统检测）: {proxy}"
+                ));
+                builder
+            }
+        },
+        None => builder,
+    }
+}
+
+/// 非 Windows：不做系统代理补探。
+#[cfg(not(windows))]
+fn apply_system_proxy(builder: UpdaterBuilder) -> UpdaterBuilder {
+    builder
+}
+
 /// 统一构建 Updater：所有检查 / 安装都从这里走（endpoint、pubkey、
 /// `requireSignedVersion` 全部继承 `tauri.conf.json`，本模块零覆盖）。
 ///
@@ -173,6 +258,8 @@ fn build_updater(app: &AppHandle, timeout: Option<Duration>) -> Result<Updater, 
         Some(t) => builder.timeout(t),
         None => builder,
     };
+    // OC-20261215-001：复合格式系统代理补探（检查与下载共用；未命中零改动）。
+    let builder = apply_system_proxy(builder);
     builder.build().map_err(|e| e.to_string())
 }
 
@@ -589,5 +676,102 @@ mod tests {
         );
         assert!(friendly_error("operation timed out").starts_with("无法访问更新服务器"));
         assert_eq!(friendly_error("invalid signature"), "invalid signature");
+    }
+
+    // ===== OC-20261215-001：复合格式系统代理解析 =====
+
+    /// 复合格式两协议同端口：取 https= 条目（本机真实形态）。
+    #[test]
+    fn compound_proxy_same_port_takes_https_entry() {
+        assert_eq!(
+            parse_compound_proxy("http=127.0.0.1:12334;https=127.0.0.1:12334"),
+            Some("http://127.0.0.1:12334".into())
+        );
+    }
+
+    /// 异端口：https= 条目优先（updater 只发 HTTPS 请求）。
+    #[test]
+    fn compound_proxy_https_entry_wins() {
+        assert_eq!(
+            parse_compound_proxy("http=10.0.0.1:8080;https=10.0.0.2:8443"),
+            Some("http://10.0.0.2:8443".into())
+        );
+    }
+
+    /// 仅 http= 条目 → 回退使用；仅 https= 条目 → 直接使用。
+    #[test]
+    fn compound_proxy_single_entry_fallbacks() {
+        assert_eq!(
+            parse_compound_proxy("http=10.0.0.1:8080"),
+            Some("http://10.0.0.1:8080".into())
+        );
+        assert_eq!(
+            parse_compound_proxy("https=p.local:8899"),
+            Some("http://p.local:8899".into())
+        );
+    }
+
+    /// 纯 host:port 格式不干预（hyper-util 处理正确，含 ProxyOverride）。
+    #[test]
+    fn plain_format_not_intercepted() {
+        assert_eq!(parse_compound_proxy("127.0.0.1:12334"), None);
+    }
+
+    /// 不支持协议（socks/ftp）、空 authority、空串、全畸形 → None。
+    #[test]
+    fn unsupported_or_malformed_entries_ignored() {
+        assert_eq!(parse_compound_proxy("ftp=127.0.0.1:21"), None);
+        assert_eq!(parse_compound_proxy("socks=127.0.0.1:1080"), None);
+        assert_eq!(parse_compound_proxy("http=;https="), None);
+        assert_eq!(parse_compound_proxy(""), None);
+        assert_eq!(parse_compound_proxy("=;=;"), None);
+    }
+
+    /// 空白容忍 + 混入裸条目不影响 https 条目提取。
+    #[test]
+    fn compound_proxy_tolerates_whitespace_and_noise() {
+        assert_eq!(
+            parse_compound_proxy(" http=10.0.0.1:8080 ;  https=10.0.0.2:8443 ; ; "),
+            Some("http://10.0.0.2:8443".into())
+        );
+        assert_eq!(
+            parse_compound_proxy("garbage;https=10.0.0.2:8443"),
+            Some("http://10.0.0.2:8443".into())
+        );
+    }
+
+    /// 解析结果必须是合法 URL（喂给 UpdaterBuilder::proxy 前的形状保证）。
+    #[test]
+    fn compound_proxy_result_is_valid_url() {
+        let url = parse_compound_proxy("http=127.0.0.1:12334;https=127.0.0.1:12334").unwrap();
+        let parsed = tauri::Url::parse(&url).unwrap();
+        assert_eq!(parsed.host_str(), Some("127.0.0.1"));
+        assert_eq!(parsed.port(), Some(12334));
+    }
+
+    /// 真机等价性冒烟：测试内独立读 registry 计算期望值，与 system_proxy_url()
+    /// 输出比对。CI 干净 runner（ProxyEnable=0 或无键）与本机（复合格式）两态皆断言。
+    #[cfg(windows)]
+    #[test]
+    fn system_proxy_url_matches_registry_truth() {
+        let settings = windows_registry::CURRENT_USER
+            .open("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
+            .ok();
+        let enabled = settings
+            .as_ref()
+            .map(|s| s.get_u32("ProxyEnable").unwrap_or(0))
+            .unwrap_or(0);
+        let server = settings.and_then(|s| s.get_string("ProxyServer").ok());
+        let env_set =
+            std::env::var_os("HTTPS_PROXY").is_some() || std::env::var_os("https_proxy").is_some();
+        let expected = if env_set {
+            None
+        } else {
+            match (enabled == 1, server.as_deref()) {
+                (true, Some(s)) => parse_compound_proxy(s),
+                _ => None,
+            }
+        };
+        assert_eq!(system_proxy_url(), expected);
     }
 }
