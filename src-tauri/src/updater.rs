@@ -6,9 +6,10 @@
 //! 不到下载 / 安装原语，也不依赖 `@tauri-apps/plugin-updater` npm 包。
 //!
 //! **自动检查（卡 D2）必须住在 Rust**：控制页窗口是按需创建的（热键 / 单实例唤起），
-//! 放前端就等于「控制页不开永远不检查」。后台线程：启动后 30s 首检，之后每 6h 一次；
-//! 命中新版本只记日志 + 发 `update-available` 事件，**绝不自动下载/安装**——安装必须
-//! 用户在控制页点按钮确认。
+//! 放前端就等于「控制页不开永远不检查」。后台线程：启动后 30s 首检，之后每 30min
+//! 一次（OC-20261214-002：6h → 30min，发布后控制页能很快知道）；控制页打开时若距
+//! 上次检查已超过 10min 再补检一次。命中新版本只记日志 + 发 `update-available`
+//! 事件，**绝不自动下载/安装**——安装必须用户在控制页点按钮确认。
 //!
 //! 隐私姿态（sir 2026-12-08 授权）：检查请求只发往 `tauri.conf.json` 配的单一 endpoint
 //! （GitHub releases latest.json），不携带 settings / API key / 用户数据。签名校验
@@ -19,6 +20,7 @@
 //! 启动 NSIS 安装器（默认装完自动重启 app）→ `std::process::exit(0)`。因此
 //! `update_install` 命令在 Windows 上通常**不会返回**：安装器起来进程就退出了。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,12 +32,19 @@ use crate::control;
 
 /// 启动后首次自动检查的延迟（卡 D2：避开启动资源争抢）。
 pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(30);
-/// 自动检查间隔（卡 D2：每 6h 一次）。
-pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+/// 自动检查间隔（OC-20261214-002：6h → 30min；发布新版本后控制页能很快知道）。
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
+/// 打开控制页时的补检阈值：距上次检查 ≥ 10min 才补检（10min 内重复打开不打扰）。
+pub const OPEN_CHECK_STALE_MS: i64 = 10 * 60 * 1000;
 /// 检查请求超时：后台线程不能被一个挂死的连接钉住。
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 /// 进度事件最小间隔：下载回调按 chunk 触发，不节流会每秒发上百条 IPC。
 const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(120);
+
+/// 补检防抖：同一时刻只允许一个静默检查在飞。
+/// 控制页打开会调 `update_status`，短时间反复打开 / 前后台循环都可能撞上，
+/// 没有这把锁就会并发发起多次同一个检查请求。
+static CHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 /// 命令名（与 `packages/ipc-types/src/index.ts` 的 COMMANDS 逐字一致）。
 pub const CMD_UPDATE_CHECK: &str = "update_check";
@@ -226,9 +235,79 @@ fn record_result(
     info
 }
 
-/// 记录「下次自动检查」时间（首检前 = now + 30s；之后 = now + 6h）。
+/// 记录「下次自动检查」时间（首检前 = now + 30s；之后 = now + 30min）。
 fn set_next_check(app: &AppHandle, delay: Duration) {
     lock_state(app).next_check_at_unix_ms = Some(now_unix_ms() + delay.as_millis() as u64);
+}
+
+/// 静默检查（后台自动循环与「打开控制页补检」共用同一条路径）。
+///
+/// 纪律不变：不弹窗、不重试轰炸；命中新版本只记日志 + `update-available` 事件
+/// （存 pending / 发事件都走 `record_result`，不重复添加事件）。
+fn run_silent_check(app: &AppHandle) {
+    winplat::log::log("updater: 自动检查开始（静默）");
+    let result = match build_updater(app, Some(CHECK_TIMEOUT)) {
+        Ok(u) => tauri::async_runtime::block_on(u.check()).map_err(|e| e.to_string()),
+        Err(e) => Err(e),
+    };
+    match &result {
+        Ok(Some(u)) => winplat::log::log(&format!(
+            "updater: 自动检查：发现新版本 {}（当前 {}）",
+            u.version, u.current_version
+        )),
+        Ok(None) => winplat::log::log("updater: 自动检查：已是最新"),
+        Err(e) => winplat::log::log(&format!("updater: 自动检查失败（静默，不重试）: {e}")),
+    }
+    record_result(app, CheckSource::Auto, &result);
+}
+
+/// 抢占检查名额：已有检查在飞时返回 false（防抖）。
+fn try_begin_check() -> bool {
+    !CHECK_IN_FLIGHT.swap(true, Ordering::SeqCst)
+}
+
+/// 释放检查名额（检查结束 —— 含失败 —— 都要释放）。
+fn end_check() {
+    CHECK_IN_FLIGHT.store(false, Ordering::SeqCst);
+}
+
+/// 发起一次静默检查（后台线程）。返回是否真的发起了。
+///
+/// 防抖：名额被占（控制页刚打开时补检在飞）就跳过本轮，等下一轮循环。
+fn spawn_silent_check(app: &AppHandle) -> bool {
+    if !try_begin_check() {
+        winplat::log::log("updater: 自动检查跳过（已有检查在进行）");
+        return false;
+    }
+    let app = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("updater-open-check".into())
+        .spawn(move || {
+            run_silent_check(&app);
+            end_check();
+        });
+    if spawned.is_err() {
+        end_check();
+        winplat::log::log("updater: 补检线程启动失败（不影响主功能）");
+        return false;
+    }
+    true
+}
+
+/// 「打开控制页」这一刻要不要补一次静默检查（纯函数，便于单测）。
+///
+/// - `None`（从没查过）→ 要查；
+/// - `Some(last)` 且 `now − last ≥ stale_ms` → 要查（**含**等于边界的情况）；
+/// - 否则（10min 内刚查过）→ 不查，避免反复打开控制页就打网络。
+pub fn should_check_on_open(
+    last_check_at_unix_ms: Option<i64>,
+    now_unix_ms: i64,
+    stale_ms: i64,
+) -> bool {
+    match last_check_at_unix_ms {
+        None => true,
+        Some(last) => now_unix_ms.saturating_sub(last) >= stale_ms,
+    }
 }
 
 /// 手动检查（控制页「检查更新」按钮）。返回 `null` = 已是最新。
@@ -360,22 +439,36 @@ pub fn update_relaunch(app: AppHandle) {
 }
 
 /// 状态查询（控制页打开时补齐：待安装版本 / 上次检查 / 下次自动检查时间）。
+///
+/// OC-20261214-002：控制页一打开就顺手补检一次 —— 距上次检查已 ≥ 10min（或从没查过）
+/// 才发起，10min 内重复打开不打扰。补检在后台线程里静默跑，命中后照旧存 pending +
+/// `update-available` 事件（前端无需改动即可亮出更新按钮）。
 #[tauri::command]
 pub fn update_status(app: AppHandle) -> UpdateStatus {
-    let guard = lock_state(&app);
-    UpdateStatus {
-        current_version: app.package_info().version.to_string(),
-        pending: guard.pending.as_ref().map(to_info),
-        last_check: guard.last_check.clone(),
-        next_check_at_unix_ms: guard.next_check_at_unix_ms,
-        installing: guard.installing,
+    let status = {
+        let guard = lock_state(&app);
+        UpdateStatus {
+            current_version: app.package_info().version.to_string(),
+            pending: guard.pending.as_ref().map(to_info),
+            last_check: guard.last_check.clone(),
+            next_check_at_unix_ms: guard.next_check_at_unix_ms,
+            installing: guard.installing,
+        }
+    };
+    // 正在安装时不补检：安装器已经把版本拉到本地，再查一遍只会添乱。
+    if !status.installing {
+        let last_at = status.last_check.as_ref().map(|l| l.at_unix_ms as i64);
+        if should_check_on_open(last_at, now_unix_ms() as i64, OPEN_CHECK_STALE_MS) {
+            spawn_silent_check(&app);
+        }
     }
+    status
 }
 
 /// 启动后台自动检查线程（卡 D2）。必须在 `UpdateState` 已 manage、窗口就绪后调用。
 ///
-/// 节奏：启动后 30s 首检 → 之后每 6h。失败静默记日志（无弹窗、无重试轰炸）；
-/// 命中新版本只记日志 + `update-available` 事件，不下载不安装。
+/// 节奏：启动后 30s 首检 → 之后每 30min（OC-20261214-002）。失败静默记日志（无弹窗、
+/// 无重试轰炸）；命中新版本只记日志 + `update-available` 事件，不下载不安装。
 pub fn spawn_auto_check(app: AppHandle) {
     set_next_check(&app, FIRST_CHECK_DELAY);
     let spawned = std::thread::Builder::new()
@@ -391,22 +484,12 @@ pub fn spawn_auto_check(app: AppHandle) {
                 first = false;
                 std::thread::sleep(delay);
                 set_next_check(&app, CHECK_INTERVAL);
-                winplat::log::log("updater: 自动检查开始（静默）");
-                let result = match build_updater(&app, Some(CHECK_TIMEOUT)) {
-                    Ok(u) => tauri::async_runtime::block_on(u.check()).map_err(|e| e.to_string()),
-                    Err(e) => Err(e),
-                };
-                match &result {
-                    Ok(Some(u)) => winplat::log::log(&format!(
-                        "updater: 自动检查：发现新版本 {}（当前 {}）",
-                        u.version, u.current_version
-                    )),
-                    Ok(None) => winplat::log::log("updater: 自动检查：已是最新"),
-                    Err(e) => {
-                        winplat::log::log(&format!("updater: 自动检查失败（静默，不重试）: {e}"))
-                    }
+                if try_begin_check() {
+                    run_silent_check(&app);
+                    end_check();
+                } else {
+                    winplat::log::log("updater: 自动检查跳过（已有检查在进行）");
                 }
-                record_result(&app, CheckSource::Auto, &result);
             }
         });
     if spawned.is_err() {
@@ -469,11 +552,33 @@ mod tests {
         assert_eq!(EVT_UPDATE_PROGRESS, "update-progress");
     }
 
-    /// 卡 D2 的节奏常量：30s 首检 + 6h 间隔（改节奏须同步交付说明与文档）。
+    /// 卡 D2 的节奏常量：30s 首检 + 30min 间隔（改节奏须同步交付说明与文档）。
     #[test]
     fn auto_check_schedule_matches_card() {
         assert_eq!(FIRST_CHECK_DELAY, Duration::from_secs(30));
-        assert_eq!(CHECK_INTERVAL, Duration::from_secs(6 * 3600));
+        assert_eq!(CHECK_INTERVAL, Duration::from_secs(30 * 60));
+    }
+
+    /// OC-20261214-002：打开控制页时的补检判据（四态）。
+    /// None → 查；刚查过（<10min）→ 不查；超过 10min → 查；恰好等于边界 → 查（≥ 判据）。
+    #[test]
+    fn should_check_on_open_four_states() {
+        let stale = OPEN_CHECK_STALE_MS;
+        let now = 1_700_000_000_000i64;
+        // 1) 从没查过 → 要查
+        assert!(should_check_on_open(None, now, stale));
+        // 2) 刚查过（1min 前）→ 不查
+        assert!(!should_check_on_open(Some(now - 60_000), now, stale));
+        // 3) 超时（11min 前）→ 要查
+        assert!(should_check_on_open(Some(now - stale - 60_000), now, stale));
+        // 4) 恰好等于边界（10min 前）→ 要查（≥ 判据）
+        assert!(should_check_on_open(Some(now - stale), now, stale));
+    }
+
+    /// 阈值常量本身锁死：10min（改了要同步卡面）。
+    #[test]
+    fn open_check_stale_is_ten_minutes() {
+        assert_eq!(OPEN_CHECK_STALE_MS, 10 * 60 * 1000);
     }
 
     /// 网络类错误给可读前缀；其他错误原样透传（不吞内容）。
