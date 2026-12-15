@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "glasssuite"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "base64 0.22.1",
  "rusqlite",
@@ -1372,6 +1372,7 @@ dependencies = [
  "ureq",
  "windows 0.62.2",
  "windows-future",
+ "windows-registry",
  "winplat",
 ]
 
@@ -5244,7 +5245,7 @@ dependencies = [
 
 [[package]]
 name = "winplat"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "serde",
  "serde_json",

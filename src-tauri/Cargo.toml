@@ -76,3 +76,6 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+# OC-20261215-001：updater 系统代理补探读 HKCU Internet Settings；与 hyper-util 0.1.21
+# 的传递依赖同款（Cargo.lock 已有 0.6.1，预期 lock 零变化）。解析规则见 updater.rs。
+windows-registry = "0.6"
