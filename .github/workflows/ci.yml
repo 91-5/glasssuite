@@ -137,7 +137,7 @@ jobs:
           $sig = [System.IO.File]::ReadAllText($sigPath).Trim()
           $latest = [ordered]@{
             version = $v
-            notes = "2026-12-08: in-app update button in the control page (check for updates / install / relaunch) plus a background update check 30s after launch and every 6 hours. Checks only - installing is always user-confirmed."
+            notes = "2026-12-15: matte-black island restyle + bubbly glass dock, mute toggle moved into the island panel, auto update checks sped up (30 min interval + silent check when opening the control page), start-menu refresh banner fix, desktop-icons toggle fix (probe-based)."
             pub_date = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
             platforms = [ordered]@{
               "windows-x86_64" = [ordered]@{
