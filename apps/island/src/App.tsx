@@ -22,7 +22,7 @@ import { NotificationIsland } from "./notification/NotificationIsland";
  * - collapsed：默认收起态 —— 时钟或歌词 + 左右两条轮换信息（内存/CPU、电量/天气）
  * - hover：Rust 钩子判定光标进入热区、移除点击穿透后推送 `island-hover=true`
  * - expanded：点击药丸展开为面板（Rust resize 窗口 420×210 → 720×480）
- * - 点击左侧小球：整岛向左滑出收起；小球下方铃铛切 AI 洞察静音
+ * - 点击左侧小球：整岛向左滑出收起；免打扰开关在展开后的面板里（OC-20261214-004）
  *
  * 与 glasspill 的唯一增量：展开态右上角的齿轮打开「AI 与网络」设置面板
  * （GlassSuite 的可配置 OpenAI 兼容端点，卡 OC-20261110-003 的 UI 入口）。
@@ -30,6 +30,8 @@ import { NotificationIsland } from "./notification/NotificationIsland";
 const WINDOW_W = 420; // 收起态窗口宽（须与 Rust ISLAND_W 一致）
 const WINDOW_W_EXPANDED = 720; // 展开态窗口宽（须与 Rust PANEL_W 一致）
 const PILL_TOP = 10; // 须与 .island-root padding-top / Rust ISLAND_MARGIN 一致
+/** 免打扰开关的本地存档键（后端只有内存态，重启靠它复原）。 */
+const MUTE_KEY = "glasssuite.mute.v1";
 const PILL_METRICS: Record<IslandMode, { w: number; h: number; winW: number }> = {
   collapsed: { w: 250, h: 44, winW: WINDOW_W },
   hover: { w: 330, h: 52, winW: WINDOW_W },
@@ -53,15 +55,27 @@ export default function App() {
 
   // 收起状态 + 免打扰
   const [isCollapsed, setIsCollapsed] = useState(false);
-  const [muted, setMuted] = useState(false);
+  // OC-20261214-004：后端的 muted 只是内存态（SharedState 里的 AtomicBool），
+  // 重启即失忆；这里用 localStorage 记住用户选择，启动时回灌 set_muted，
+  // 保证「重启 app 后状态保持」，且后端真静音（不外联、不 emit）。
+  const [muted, setMuted] = useState(() => {
+    try {
+      return localStorage.getItem(MUTE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
   const toggleCollapse = () => setIsCollapsed((v) => !v);
   // 免打扰同步到 Rust：AI 侧据此既不弹也不调 API（省 token）
-  const toggleMute = () =>
-    setMuted((v) => {
-      const next = !v;
-      invoke("set_muted", { muted: next }).catch(() => {});
-      return next;
-    });
+  const toggleMute = () => setMuted((v) => !v);
+  useEffect(() => {
+    try {
+      localStorage.setItem(MUTE_KEY, muted ? "1" : "0");
+    } catch {
+      /* 隐私模式下 localStorage 不可用：内存态仍然有效，只是不跨重启 */
+    }
+    invoke("set_muted", { muted }).catch(() => {});
+  }, [muted]);
 
   // 设置面板（AI 与网络）
   const [showSettings, setShowSettings] = useState(false);
@@ -138,9 +152,8 @@ export default function App() {
     }
   }, [mode]);
 
-  // 收起小球热区：让钩子在小球（及其下方免打扰铃铛）上也能取消穿透，
-  // 否则窗口默认穿透，点铃铛的点击会落到桌面。
-  // 高度取 70：容器 top 10 + padding 4 → 球 14..50 → gap 4 → 铃铛约 54..78。
+  // 收起小球热区：让钩子在小球上也能取消穿透，否则窗口默认穿透，点小球的点击会落到桌面。
+  // 高度取 44：容器 top 10 + padding 4 → 球 14..50（OC-20261214-004 起球下方没有铃铛了）。
   // x 随形态变化，必须与 CSS 的 .collapse-ball-container left 保持一致：
   //   收起 20px / 悬浮 1px / 常驻 41px / 展开 36px
   useEffect(() => {
@@ -151,7 +164,7 @@ export default function App() {
         : mode === "hover"
           ? 1
           : 41;
-    invoke("set_ball_hotzone", { x: ballX, y: 10, w: 36, h: 70 }).catch(() => {});
+    invoke("set_ball_hotzone", { x: ballX, y: 10, w: 36, h: 44 }).catch(() => {});
   }, [mode, isCollapsed]);
 
   // 封面染色：主色提取一次，喂给 CSS 变量
@@ -177,12 +190,7 @@ export default function App() {
         showSettings ? "settings-open" : ""
       } ${nightDim ? "night-dim" : ""}`}
     >
-      <CollapseBall
-        collapsed={isCollapsed}
-        onToggle={toggleCollapse}
-        muted={muted}
-        onToggleMute={toggleMute}
-      />
+      <CollapseBall collapsed={isCollapsed} onToggle={toggleCollapse} />
       <div className={`island-main ${isCollapsed ? "collapsed" : ""}`}>
         <Pill
           media={media}
@@ -198,6 +206,8 @@ export default function App() {
           network={network}
           networkHistory={networkHistory}
           lyrics={lyrics}
+          muted={muted}
+          onToggleMute={toggleMute}
           onExpand={() => setMode("expanded")}
           onControl={onControl}
           onSeek={onSeek}
