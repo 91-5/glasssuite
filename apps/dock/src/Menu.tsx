@@ -25,6 +25,13 @@ interface MenuSnapshot {
   pinned: string[];
 }
 
+/** OC-20261214-003 Fix A：刷新类横幅（点 ⟳ 后出现的那两条）。
+ *  它们原来没有任何清除路径 —— 点一次就永久停在「正在重新扫描应用列表…」。
+ *  现在两条路径都会清掉它：① 提示到点自动清（1.8s）；② 轮询 tick 看到扫描回到
+ *  完成态时当场清。只认这两条文案，别的提示（错误等）不受影响。 */
+const REFRESH_NOTICES = ["正在重新扫描应用列表…", "正在扫描中，请稍候…"];
+const isRefreshNotice = (msg: string) => REFRESH_NOTICES.includes(msg);
+
 /** 玻璃开始菜单面板（OC-20261030-003 任务 C；sir 反馈迭代：收藏制）。
  *  普通模式 = menu.json 收藏列表（可右键移除）；⊕ 进入添加模式 = 全量目录点选添加。
  *  展开不等枚举/图标：立即显示 + 占位块，400ms 轮询补齐（只在面板打开时轮询）。
@@ -55,6 +62,11 @@ function MenuApp() {
           if (stopped) return;
           setSnap(r);
           setRefreshing(!!r.scanning);
+          // OC-20261214-003 Fix A：扫描回到完成态 → 刷新类横幅当场消失
+          // （横幅不再永久残留；只清刷新提示，错误提示交给 flash 的 1.8s 纪律）。
+          if (r.ready && r.icons_done && !r.scanning) {
+            setNotice((prev) => (isRefreshNotice(prev) ? "" : prev));
+          }
           if (!r.ready || !r.icons_done || r.scanning) timer = window.setTimeout(tick, 400);
         })
         .catch(() => {
@@ -98,6 +110,16 @@ function MenuApp() {
   const flash = (msg: string) => {
     setNotice(msg);
     window.setTimeout(() => setNotice(""), 1800);
+  };
+
+  // OC-20261214-003 Fix A：刷新类横幅必须随状态消亡。
+  // 两条清除路径：① 提示到点自动清（1.8s，与 flash 同纪律，但只清自己那条，
+  //      不会误伤后来的错误提示）；② 轮询 tick 看到扫描回到完成态时立刻清掉。
+  const clearRefreshNotice = () =>
+    setNotice((prev) => (isRefreshNotice(prev) ? "" : prev));
+  const showRefreshNotice = (msg: string) => {
+    setNotice(msg);
+    window.setTimeout(clearRefreshNotice, 1800);
   };
 
   // 二次确认倒计时：3s 内不确认自动取消
@@ -165,10 +187,10 @@ function MenuApp() {
   // 自增 pollSeq 让上面的轮询 effect 重新跑到扫描结束，新装软件即可出现在列表。
   const refresh = () => {
     setRefreshing(true);
-    setNotice("正在重新扫描应用列表…");
+    showRefreshNotice("正在重新扫描应用列表…");
     invoke<boolean>("menu_refresh")
       .then((started) => {
-        if (!started) setNotice("正在扫描中，请稍候…");
+        if (!started) showRefreshNotice("正在扫描中，请稍候…");
       })
       .catch((e) => {
         setRefreshing(false);
