@@ -175,9 +175,18 @@ fn to_info(u: &Update) -> UpdateInfo {
 /// WinInet 语义里 `https=` 指「为 HTTPS 流量服务的代理」，代理端口普遍只收明文
 /// CONNECT。已知取舍：复合格式场景不模拟 ProxyOverride（该场景现状是代理被整串
 /// 丢弃，无既有行为可回归）；socks-only 不支持（reqwest 未开 socks feature）。
+///
+/// **行为变化登记（OC-20261215-002 / 评审 AD7）**：补探命中 = 显式代理整体接管
+/// reqwest 的系统检测，该场景下 `ProxyOverride` / `NO_PROXY` 旁路不再生效——
+/// 对被接管场景（复合格式）而言现状是直连全断，接管是从不可用到可用的升级，
+/// 不是既有旁路行为的回退。
 #[cfg(windows)]
 fn system_proxy_url() -> Option<String> {
-    if std::env::var_os("HTTPS_PROXY").is_some() || std::env::var_os("https_proxy").is_some() {
+    // env 检查含 ALL_PROXY/all_proxy（评审 AD1）：hyper-util 对 https 的 env
+    // 优先级是 HTTPS_PROXY → ALL_PROXY，任一存在说明 env 路径已有代理，registry
+    // 补探不得覆盖它。
+    const ENV_PROXY_VARS: [&str; 4] = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
+    if any_env_set(&ENV_PROXY_VARS, |k| std::env::var_os(k)) {
         return None;
     }
     let settings = windows_registry::CURRENT_USER
@@ -191,7 +200,10 @@ fn system_proxy_url() -> Option<String> {
 }
 
 /// 复合格式 `ProxyServer` 解析（纯函数便于单测）：含 `=` 才视为复合格式，
-/// `https=` 条目优先、`http=` 回退；其余协议（socks/ftp 等）与畸形条目忽略。
+/// `https=` 条目优先、`http=` 回退（scheme 匹配大小写不敏感，评审 AD2）；其余
+/// 协议（socks/ftp 等）忽略。条目 authority 须是 `host[:port]` 形状（评审 AD3）：
+/// 含 `://`、`/` 或空白字符视为畸形，跳过该条目；userinfo（`user:pass@host:port`）
+/// 合法保留（reqwest 支持，且现状此类配置同样是直连，不劣化）。
 /// 返回 `http://host:port`；None = 不干预（交给 hyper-util 系统检测）。
 fn parse_compound_proxy(server: &str) -> Option<String> {
     if !server.contains('=') {
@@ -204,17 +216,55 @@ fn parse_compound_proxy(server: &str) -> Option<String> {
             continue; // 裸条目（无 '='）：hyper-util 对纯格式的处理已正确
         };
         let authority = authority.trim();
-        if authority.is_empty() {
+        if !valid_authority(authority) {
             continue;
         }
-        match scheme.trim() {
-            "https" => https_entry = Some(authority),
-            "http" => http_entry = Some(authority),
-            _ => {}
+        if scheme.trim().eq_ignore_ascii_case("https") {
+            https_entry = Some(authority);
+        } else if scheme.trim().eq_ignore_ascii_case("http") {
+            http_entry = Some(authority);
         }
     }
     let authority = https_entry.or(http_entry)?;
     Some(format!("http://{authority}"))
+}
+
+/// authority 形状校验（评审 AD3）：`host[:port]`，可带 userinfo（`user:pass@`）。
+/// 拒绝：空、含 `://`（scheme 前缀混入，如 `http=http://host:port`）、含 `/`、
+/// 含空白字符。
+fn valid_authority(authority: &str) -> bool {
+    !authority.is_empty()
+        && !authority.contains("://")
+        && !authority.contains('/')
+        && !authority.chars().any(char::is_whitespace)
+}
+
+/// env 代理变量任一存在即 true（评审 AD1）。抽出快照参数便于单测——
+/// 生产调用传 `std::env::var_os`。
+fn any_env_set<S: AsRef<str>>(
+    vars: &[S],
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> bool {
+    vars.iter().any(|v| get(v.as_ref()).is_some())
+}
+
+/// 日志掩码（评审 AD4）：代理 URL 可能带 userinfo 凭据，进日志前把
+/// `user:pass@` 折成 `***@`；解析失败返回占位符，绝不打原文。
+fn mask_proxy_for_log(proxy: &str) -> String {
+    match proxy.parse::<tauri::Url>() {
+        Ok(url) => {
+            if url.username().is_empty() && url.password().is_none() {
+                proxy.to_string()
+            } else {
+                let host_port = match url.port() {
+                    Some(p) => format!("{}:{p}", url.host_str().unwrap_or("")),
+                    None => url.host_str().unwrap_or("").to_string(),
+                };
+                format!("{}://***@{host_port}", url.scheme())
+            }
+        }
+        Err(_) => "[unparseable-proxy-url]".to_string(),
+    }
 }
 
 /// 把系统代理（若命中复合格式场景）接到 UpdaterBuilder 上；显式代理会整体
@@ -223,10 +273,18 @@ fn parse_compound_proxy(server: &str) -> Option<String> {
 fn apply_system_proxy(builder: UpdaterBuilder) -> UpdaterBuilder {
     match system_proxy_url() {
         Some(proxy) => match proxy.parse::<tauri::Url>() {
-            Ok(url) => builder.proxy(url),
+            Ok(url) => {
+                // 命中补探路径打点（评审 AD5），代理串经掩码（评审 AD4）
+                winplat::log::log(&format!(
+                    "updater: 系统代理补探命中（复合格式），显式代理接管: {}",
+                    mask_proxy_for_log(&proxy)
+                ));
+                builder.proxy(url)
+            }
             Err(_) => {
                 winplat::log::log(&format!(
-                    "updater: 系统代理 URL 解析失败（保守回退系统检测）: {proxy}"
+                    "updater: 系统代理 URL 解析失败（保守回退系统检测）: {}",
+                    mask_proxy_for_log(&proxy)
                 ));
                 builder
             }
@@ -762,8 +820,10 @@ mod tests {
             .map(|s| s.get_u32("ProxyEnable").unwrap_or(0))
             .unwrap_or(0);
         let server = settings.and_then(|s| s.get_string("ProxyServer").ok());
-        let env_set =
-            std::env::var_os("HTTPS_PROXY").is_some() || std::env::var_os("https_proxy").is_some();
+        let env_set = std::env::var_os("HTTPS_PROXY").is_some()
+            || std::env::var_os("https_proxy").is_some()
+            || std::env::var_os("ALL_PROXY").is_some()
+            || std::env::var_os("all_proxy").is_some();
         let expected = if env_set {
             None
         } else {
@@ -773,5 +833,76 @@ mod tests {
             }
         };
         assert_eq!(system_proxy_url(), expected);
+    }
+
+    // ===== OC-20261215-002：advisory 加固 =====
+
+    /// AD2：scheme 大小写不敏感。
+    #[test]
+    fn compound_proxy_scheme_case_insensitive() {
+        assert_eq!(
+            parse_compound_proxy("HTTP=10.0.0.1:8080;HTTPS=10.0.0.2:8443"),
+            Some("http://10.0.0.2:8443".into())
+        );
+        assert_eq!(
+            parse_compound_proxy("Https=p.local:8899"),
+            Some("http://p.local:8899".into())
+        );
+    }
+
+    /// AD3：畸形 authority（scheme 前缀混入 / 含路径）跳过；有效条目仍可用。
+    #[test]
+    fn compound_proxy_rejects_malformed_authorities() {
+        assert_eq!(parse_compound_proxy("https=http://127.0.0.1:8080"), None);
+        assert_eq!(parse_compound_proxy("https=host/path:1"), None);
+        assert_eq!(
+            parse_compound_proxy("https=http://x:1;https=10.0.0.2:8443"),
+            Some("http://10.0.0.2:8443".into())
+        );
+    }
+
+    /// AD3：userinfo（user:pass@host:port）合法保留。
+    #[test]
+    fn compound_proxy_keeps_userinfo_authority() {
+        assert_eq!(
+            parse_compound_proxy("https=user:pass@10.0.0.2:8443"),
+            Some("http://user:pass@10.0.0.2:8443".into())
+        );
+    }
+
+    /// AD4：掩码——带凭据的折成 ***@，不带的原样。
+    #[test]
+    fn mask_proxy_for_log_masks_userinfo() {
+        assert_eq!(
+            mask_proxy_for_log("http://user:secret@127.0.0.1:12334"),
+            "http://***@127.0.0.1:12334"
+        );
+        assert_eq!(
+            mask_proxy_for_log("http://127.0.0.1:12334"),
+            "http://127.0.0.1:12334"
+        );
+    }
+
+    /// AD4：不可解析的代理串绝不进日志原文。
+    #[test]
+    fn mask_proxy_for_log_never_leaks_unparseable() {
+        assert_eq!(mask_proxy_for_log("not a url"), "[unparseable-proxy-url]");
+        assert_eq!(mask_proxy_for_log(""), "[unparseable-proxy-url]");
+    }
+
+    /// AD1：env 四变量任一存在即不干预（快照注入，不碰真实进程 env）。
+    #[test]
+    fn env_check_covers_all_four_proxy_vars() {
+        let vars = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
+        let none: std::collections::HashMap<&str, &str> = Default::default();
+        let get = |k: &str| none.get(k).map(|s| std::ffi::OsString::from(*s));
+        assert!(!any_env_set(&vars, get), "全空 → false");
+
+        for set_var in vars {
+            let mut m = std::collections::HashMap::new();
+            m.insert(set_var, "http://proxy:1");
+            let get = |k: &str| m.get(k).map(|s| std::ffi::OsString::from(*s));
+            assert!(any_env_set(&vars, get), "{set_var} 单独存在 → true");
+        }
     }
 }
