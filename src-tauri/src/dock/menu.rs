@@ -340,7 +340,9 @@ fn should_auto_rescan(last_ok: Option<std::time::Instant>, now: std::time::Insta
 /// OC-20261206-001 K2：旧实现是一次性 latch（EXTRACT_STARTED），首次展开后再也不枚举，
 /// 新装软件永远进不了目录。现在扫描可重入：`refresh_catalog`（手动刷新）与
 /// `ensure_catalog`（展开时过期自动重扫）都走这里，复用同一套枚举 + 图标提取。
-fn spawn_scan(reason: &str) -> bool {
+/// 触发一次后台目录扫描（枚举 + 图标提取）；扫描已在跑则丢弃并返回 false。
+/// watcher.rs（OC-20261221-001）经此把 shell 变更事件接到同一扫描管线。
+pub(crate) fn spawn_scan(reason: &str) -> bool {
     if SCAN_RUNNING.swap(true, Ordering::SeqCst) {
         log(&format!("scan skipped ({reason}): already running"));
         return false;

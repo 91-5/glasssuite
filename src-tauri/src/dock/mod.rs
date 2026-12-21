@@ -36,6 +36,9 @@ pub mod running;
 pub mod taskbar;
 
 pub mod api;
+/// OC-20261221-001：目录变更监听（SHChangeNotifyRegister，事件触发重扫）。
+#[cfg(windows)]
+pub mod watcher;
 
 // Tauri 用于窗口显示/隐藏与定位
 use tauri::{Manager, PhysicalPosition};
