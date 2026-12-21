@@ -255,6 +255,11 @@ pub fn run() {
             // ---- dock 域（glassdesk setup 移植）----
             dock_setup(&handle);
 
+            // OC-20261221-001：目录变更监听——装/卸应用（Win32 .lnk / UWP 包）
+            // 秒级触发目录重扫；失败静默降级到既有 TTL 兜底。
+            #[cfg(windows)]
+            dock::watcher::spawn_catalog_watcher();
+
             // 功能域线程（各自内部按配置决定是否真的联网/读取）。
             //
             // OC-20261208-001：后台自动检查线程（启动后 30s 首检，之后每 6h；只发现不安装）。
