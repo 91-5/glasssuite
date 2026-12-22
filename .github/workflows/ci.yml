@@ -137,7 +137,7 @@ jobs:
           $sig = [System.IO.File]::ReadAllText($sigPath).Trim()
           $latest = [ordered]@{
             version = $v
-            notes = "2026-12-15: updater proxy handling hardening — respects ALL_PROXY environment variables, accepts case-insensitive per-protocol proxy entries, validates proxy address format, and masks proxy credentials in logs."
+            notes = "2026-12-22: start menu catalog refreshes within seconds after installing or uninstalling apps (Win32 shortcuts or Store/UWP packages) via Windows shell change notifications; the 10-minute periodic rescan remains as a fallback. No other changes."
             pub_date = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
             platforms = [ordered]@{
               "windows-x86_64" = [ordered]@{
